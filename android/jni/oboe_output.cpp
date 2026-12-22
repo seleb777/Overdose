@@ -100,11 +100,10 @@ std::uint32_t OboeAudioOutput::activeSampleRate() const noexcept {
 std::string OboeAudioOutput::activeDeviceName() const {
     std::lock_guard<std::mutex> lock(streamMutex_);
     if (!stream_) {
-        return "Oboe (standby)";
+        return "Oboe";
     }
-    const char* api = (stream_->getAudioApi() == oboe::AudioApi::AAudio) ? "AAudio" : "OpenSLES";
-    const char* mode = (stream_->getSharingMode() == oboe::SharingMode::Exclusive) ? "Exclusive" : "Shared";
-    return std::string("Oboe ") + api + " (" + mode + ")";
+    const bool exclusive = (stream_->getSharingMode() == oboe::SharingMode::Exclusive);
+    return exclusive ? "Oboe Excl" : "Oboe AAudio";
 }
 
 oboe::DataCallbackResult OboeAudioOutput::onAudioReady(

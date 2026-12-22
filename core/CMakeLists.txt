@@ -43,11 +43,11 @@ else()
         src/stem_separator.cpp
         src/audio_engine.cpp
         src/desktop_audio_output.cpp
-        PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic"
+        PROPERTIES COMPILE_OPTIONS "-O3;-Wall;-Wextra;-Wpedantic"
     )
     set_source_files_properties(
         src/miniaudio_impl.c
-        PROPERTIES COMPILE_OPTIONS "-w"
+        PROPERTIES COMPILE_OPTIONS "-O3;-w"
     )
 endif()
 

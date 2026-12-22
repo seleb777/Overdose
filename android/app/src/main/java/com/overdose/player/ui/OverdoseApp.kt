@@ -1,6 +1,9 @@
 package com.overdose.player.ui
 
 import android.net.Uri
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -69,6 +73,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -76,11 +81,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.overdose.player.audio.AlbumArtLoader
+import com.overdose.player.audio.ArtworkData
 import com.overdose.player.audio.LocalTrack
 import com.overdose.player.audio.PlayerUiState
 import com.overdose.player.audio.StemPresetUi
@@ -418,20 +430,20 @@ private fun TrackRow(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) 
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(
-                    Brush.linearGradient(
-                        if (isActive) listOf(AccentMint.copy(alpha = 0.35f), AccentCyan.copy(alpha = 0.25f))
-                        else listOf(SurfaceCard, SurfaceElevated)
-                    )
-                ),
+                .clip(RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (isActive) Icons.Rounded.GraphicEq else Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = if (isActive) AccentMint else TextSecondary,
-                modifier = Modifier.size(22.dp)
+            TrackArtwork(
+                track = track,
+                modifier = Modifier.fillMaxSize(),
+                targetPx = 192,
+                fallbackIcon = if (isActive) Icons.Rounded.GraphicEq else Icons.Rounded.MusicNote,
+                fallbackTint = if (isActive) AccentMint else TextSecondary,
+                iconSize = 22.dp,
+                fallbackBrush = Brush.linearGradient(
+                    if (isActive) listOf(AccentMint.copy(alpha = 0.35f), AccentCyan.copy(alpha = 0.25f))
+                    else listOf(SurfaceCard, SurfaceElevated)
+                )
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
@@ -502,11 +514,18 @@ private fun MiniPlayerBar(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Brush.linearGradient(listOf(AccentMint.copy(alpha = 0.3f), AccentCyan.copy(alpha = 0.3f)))),
+                    .clip(RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Album, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(22.dp))
+                TrackArtwork(
+                    track = track,
+                    modifier = Modifier.fillMaxSize(),
+                    targetPx = 160,
+                    fallbackIcon = Icons.Rounded.Album,
+                    fallbackTint = TextPrimary,
+                    iconSize = 22.dp,
+                    fallbackBrush = Brush.linearGradient(listOf(AccentMint.copy(alpha = 0.3f), AccentCyan.copy(alpha = 0.3f)))
+                )
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -568,12 +587,22 @@ private fun NowPlayingScreen(
     val displayProgress = if (isDragging) dragProgress else liveProgress
     val displayPosMs = if (isDragging) (dragProgress * state.durationMs).toLong() else state.positionMs
 
+    val context = LocalContext.current
+    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
+        value = AlbumArtLoader.load(context, track, targetPx = 768)
+    }
+    val topAmbient by animateColorAsState(
+        targetValue = artworkData?.ambientColor ?: Color(0xFF13222B),
+        animationSpec = tween(durationMillis = 450),
+        label = "ambientGlow"
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFF13222B), ObsidianBg, Color(0xFF07090D))
+                    colors = listOf(topAmbient, ObsidianBg, Color(0xFF07090D))
                 )
             )
             .statusBarsPadding()
@@ -624,23 +653,45 @@ private fun NowPlayingScreen(
                     .fillMaxWidth(0.84f)
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(Color(0xFF1A2935), Color(0xFF121822), Color(0xFF1B152B))
-                        )
-                    )
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                if (state.isLoading) {
-                    CircularProgressIndicator(color = AccentMint)
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Album,
-                        contentDescription = null,
-                        tint = AccentCyan.copy(alpha = 0.55f),
-                        modifier = Modifier.size(106.dp)
+                val bmp = artworkData?.bitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = track.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(Color(0xFF1A2935), Color(0xFF121822), Color(0xFF1B152B))
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Album,
+                            contentDescription = null,
+                            tint = AccentCyan.copy(alpha = 0.55f),
+                            modifier = Modifier.size(106.dp)
+                        )
+                    }
+                }
+                if (state.isLoading) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = AccentMint)
+                    }
                 }
             }
 
@@ -692,7 +743,7 @@ private fun NowPlayingScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            Slider(
+            SlimSpotifySlider(
                 value = displayProgress,
                 onValueChange = {
                     isDragging = true
@@ -702,11 +753,9 @@ private fun NowPlayingScreen(
                     onSeekCommit(dragProgress)
                     isDragging = false
                 },
-                colors = SliderDefaults.colors(
-                    thumbColor = TextPrimary,
-                    activeTrackColor = AccentMint,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.14f)
-                ),
+                activeColor = AccentMint,
+                thumbColor = TextPrimary,
+                inactiveColor = Color.White.copy(alpha = 0.14f),
                 modifier = Modifier.fillMaxWidth()
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -959,15 +1008,13 @@ private fun StemsSheetContent(
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.width(92.dp)
                 )
-                Slider(
+                SlimSpotifySlider(
                     value = stem.gain,
                     onValueChange = { onGainChange(stem.index, it) },
                     valueRange = 0f..1.5f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = AccentCyan,
-                        activeTrackColor = AccentCyan,
-                        inactiveTrackColor = SurfaceElevated
-                    ),
+                    activeColor = AccentCyan,
+                    thumbColor = TextPrimary,
+                    inactiveColor = SurfaceElevated,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
@@ -1050,15 +1097,14 @@ private fun SpeedSheetContent(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Slider(
+        SlimSpotifySlider(
             value = speed,
             onValueChange = { onSpeedChange((it * 20f).roundToInt() / 20f) },
             valueRange = 0.5f..2.0f,
-            colors = SliderDefaults.colors(
-                thumbColor = AccentMint,
-                activeTrackColor = AccentMint,
-                inactiveTrackColor = SurfaceElevated
-            )
+            activeColor = AccentMint,
+            thumbColor = TextPrimary,
+            inactiveColor = SurfaceElevated,
+            modifier = Modifier.fillMaxWidth()
         )
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1210,16 +1256,111 @@ private fun LyricsSheetContent(
     }
 }
 
+@Composable
+private fun TrackArtwork(
+    track: LocalTrack,
+    modifier: Modifier = Modifier,
+    targetPx: Int = 256,
+    fallbackIcon: ImageVector = Icons.Rounded.MusicNote,
+    fallbackTint: Color = TextSecondary,
+    iconSize: Dp = 22.dp,
+    fallbackBrush: Brush = Brush.linearGradient(listOf(SurfaceCard, SurfaceElevated))
+) {
+    val context = LocalContext.current
+    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
+        value = AlbumArtLoader.load(context, track, targetPx)
+    }
+    val bmp = artworkData?.bitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = track.title,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier.background(fallbackBrush),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = fallbackIcon,
+                contentDescription = null,
+                tint = fallbackTint,
+                modifier = Modifier.size(iconSize)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SlimSpotifySlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    onValueChangeFinished: (() -> Unit)? = null,
+    activeColor: Color = AccentMint,
+    thumbColor: Color = TextPrimary,
+    inactiveColor: Color = Color.White.copy(alpha = 0.14f)
+) {
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        valueRange = valueRange,
+        onValueChangeFinished = onValueChangeFinished,
+        modifier = modifier,
+        colors = SliderDefaults.colors(
+            thumbColor = thumbColor,
+            activeTrackColor = activeColor,
+            inactiveTrackColor = inactiveColor
+        ),
+        thumb = {
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(thumbColor)
+            )
+        },
+        track = { sliderState ->
+            val range = (sliderState.valueRange.endInclusive - sliderState.valueRange.start).coerceAtLeast(1e-6f)
+            val fraction = ((sliderState.value - sliderState.valueRange.start) / range).coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(inactiveColor)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(50))
+                        .background(activeColor)
+                )
+            }
+        }
+    )
+}
+
+private fun formatKhzCompact(hz: Int): String {
+    val khz = hz / 1000.0
+    val raw = String.format(Locale.US, "%.1f", khz)
+    return if (raw.endsWith(".0")) raw.dropLast(2) else raw
+}
+
 private fun buildEngineBadge(state: PlayerUiState): String {
     val sox = if (state.hasSoxBackend) "SoX VHQ" else "Cubic"
     return "$sox · ${state.outputDeviceName}"
 }
 
 private fun buildSignalPathText(state: PlayerUiState, track: LocalTrack): String {
-    val srcKhz = if (state.sourceSampleRate > 0) "${state.sourceSampleRate / 1000.0}k" else ""
-    val outKhz = "${state.outputSampleRate / 1000.0}kHz"
-    val ratePart = if (srcKhz.isNotEmpty() && state.sourceSampleRate != state.outputSampleRate) {
-        "$srcKhz → $outKhz"
+    val outKhz = "${formatKhzCompact(state.outputSampleRate)}kHz"
+    val ratePart = if (state.sourceSampleRate > 0 && state.sourceSampleRate != state.outputSampleRate) {
+        "${formatKhzCompact(state.sourceSampleRate)}→$outKhz"
     } else {
         outKhz
     }

@@ -26,7 +26,7 @@ enum class StemPresetUi(val id: Int, val label: String) {
     ORIGINAL(0, "Оригинал"),
     INSTRUMENTAL(1, "Минус"),
     ACAPELLA(2, "Акапелла"),
-    RHYTHM(3, "Бас + Барабаны")
+    RHYTHM(3, "Ритм")
 }
 
 enum class StemQualityUi(val tierId: Int, val title: String, val subtitle: String) {
