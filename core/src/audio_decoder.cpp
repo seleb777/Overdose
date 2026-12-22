@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -267,6 +268,100 @@ Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& 
 
     if (outBuffer.empty()) {
         return Result::failure("Decoded audio file contains 0 PCM frames: " + path.string());
+    }
+
+    return Result::success();
+}
+
+Result AudioDecoder::extractWaveformPeaks(
+    const std::filesystem::path& path,
+    std::size_t barCount,
+    std::vector<float>& outPeaks
+) {
+    if (barCount == 0) {
+        outPeaks.clear();
+        return Result::success();
+    }
+
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder decoder{};
+
+#ifdef _WIN32
+    const ma_result initRes = ma_decoder_init_file_w(path.c_str(), &config, &decoder);
+#else
+    const ma_result initRes = ma_decoder_init_file(path.c_str(), &config, &decoder);
+#endif
+    if (initRes != MA_SUCCESS) {
+        return Result::failure("Failed to open audio file for waveform extraction: " + path.string());
+    }
+
+    const std::uint32_t channels = decoder.outputChannels;
+    if (channels == 0) {
+        ma_decoder_uninit(&decoder);
+        return Result::failure("Invalid channel count (0) during waveform extraction");
+    }
+
+    ma_uint64 totalFrames = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames) != MA_SUCCESS || totalFrames == 0) {
+        ma_decoder_uninit(&decoder);
+        outPeaks.assign(barCount, 0.35f);
+        return Result::success();
+    }
+
+    outPeaks.assign(barCount, 0.0f);
+    std::vector<double> sumSq(barCount, 0.0);
+    std::vector<std::size_t> counts(barCount, 0u);
+
+    constexpr ma_uint64 kChunkFrames = 4096;
+    std::vector<float> chunk(static_cast<std::size_t>(kChunkFrames) * channels);
+
+    ma_uint64 frameCursor = 0;
+    while (true) {
+        ma_uint64 framesRead = 0;
+        const ma_result readRes = ma_decoder_read_pcm_frames(&decoder, chunk.data(), kChunkFrames, &framesRead);
+        if (framesRead > 0) {
+            // Sub-sample every 8th frame for blazing fast extraction even on 10-minute Hi-Res FLACs
+            const ma_uint64 stride = (totalFrames > 200000) ? 8u : 1u;
+            for (ma_uint64 f = 0; f < framesRead; f += stride) {
+                const ma_uint64 absFrame = frameCursor + f;
+                std::size_t bar = static_cast<std::size_t>((absFrame * barCount) / totalFrames);
+                if (bar >= barCount) bar = barCount - 1;
+
+                const std::size_t base = static_cast<std::size_t>(f) * channels;
+                float peak = 0.0f;
+                for (std::uint32_t ch = 0; ch < channels; ++ch) {
+                    const float v = std::fabs(chunk[base + ch]);
+                    if (v > peak) peak = v;
+                }
+                sumSq[bar] += static_cast<double>(peak) * static_cast<double>(peak);
+                counts[bar] += 1u;
+            }
+            frameCursor += framesRead;
+        }
+        if (readRes == MA_AT_END || framesRead == 0) {
+            break;
+        }
+        if (readRes != MA_SUCCESS) {
+            break;
+        }
+    }
+
+    ma_decoder_uninit(&decoder);
+
+    float maxVal = 0.0f;
+    for (std::size_t i = 0; i < barCount; ++i) {
+        if (counts[i] > 0) {
+            outPeaks[i] = static_cast<float>(std::sqrt(sumSq[i] / static_cast<double>(counts[i])));
+            if (outPeaks[i] > maxVal) maxVal = outPeaks[i];
+        }
+    }
+
+    if (maxVal > 1e-5f) {
+        for (float& p : outPeaks) {
+            p = std::clamp(0.08f + 0.92f * (p / maxVal), 0.08f, 1.0f);
+        }
+    } else {
+        outPeaks.assign(barCount, 0.12f);
     }
 
     return Result::success();

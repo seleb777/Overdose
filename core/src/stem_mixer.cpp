@@ -3,11 +3,15 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define OVERDOSE_USE_NEON 1
+#endif
+
 namespace overdose {
 namespace {
 
 inline float softLimit(float x) noexcept {
-    // Transparent up to +-0.95, smooth saturation beyond to avoid harsh digital clipping when boosting stems.
     constexpr float kThreshold = 0.95f;
     const float absX = std::fabs(x);
     if (absX <= kThreshold) {
@@ -149,7 +153,39 @@ void StemMixer::mixInterleaved(
     }
 
     const std::size_t totalSamples = frameCount * channels;
-    for (std::size_t i = 0; i < totalSamples; ++i) {
+    std::size_t i = 0;
+
+#ifdef OVERDOSE_USE_NEON
+    const float32x4_t vGain0 = vdupq_n_f32(gains[0]);
+    const float32x4_t vGain1 = vdupq_n_f32(gains[1]);
+    const float32x4_t vGain2 = vdupq_n_f32(gains[2]);
+    const float32x4_t vGain3 = vdupq_n_f32(gains[3]);
+    const float32x4_t vThresh = vdupq_n_f32(0.95f);
+    const float32x4_t vNegThresh = vdupq_n_f32(-0.95f);
+
+    for (; (i + 4) <= totalSamples; i += 4) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        if (gains[0] > 0.0f) acc = vfmaq_f32(acc, vld1q_f32(stemPointers[0] + i), vGain0);
+        if (gains[1] > 0.0f) acc = vfmaq_f32(acc, vld1q_f32(stemPointers[1] + i), vGain1);
+        if (gains[2] > 0.0f) acc = vfmaq_f32(acc, vld1q_f32(stemPointers[2] + i), vGain2);
+        if (gains[3] > 0.0f) acc = vfmaq_f32(acc, vld1q_f32(stemPointers[3] + i), vGain3);
+
+        // Fast path: only invoke tanh scalar limiter if any lane exceeds +-0.95
+        const uint32x4_t over = vorrq_u32(vcgtq_f32(acc, vThresh), vcltq_f32(acc, vNegThresh));
+        if (vmaxvq_u32(over) == 0u) {
+            vst1q_f32(outInterleaved + i, acc);
+        } else {
+            float tmp[4];
+            vst1q_f32(tmp, acc);
+            outInterleaved[i + 0] = softLimit(tmp[0]);
+            outInterleaved[i + 1] = softLimit(tmp[1]);
+            outInterleaved[i + 2] = softLimit(tmp[2]);
+            outInterleaved[i + 3] = softLimit(tmp[3]);
+        }
+    }
+#endif
+
+    for (; i < totalSamples; ++i) {
         float sum = 0.0f;
         for (std::size_t s = 0; s < kStemCount; ++s) {
             if (gains[s] > 0.0f) {

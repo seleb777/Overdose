@@ -36,6 +36,11 @@ if(MSVC)
         PROPERTIES COMPILE_OPTIONS "/W4"
     )
 else()
+    if(ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+        set(OVERDOSE_OPT_FLAGS "-O3;-march=armv8-a+simd;-ftree-vectorize")
+    else()
+        set(OVERDOSE_OPT_FLAGS "-O3")
+    endif()
     set_source_files_properties(
         src/audio_decoder.cpp
         src/resampler.cpp
@@ -43,12 +48,17 @@ else()
         src/stem_separator.cpp
         src/audio_engine.cpp
         src/desktop_audio_output.cpp
-        PROPERTIES COMPILE_OPTIONS "-O3;-Wall;-Wextra;-Wpedantic"
+        PROPERTIES COMPILE_OPTIONS "${OVERDOSE_OPT_FLAGS};-Wall;-Wextra;-Wpedantic"
     )
     set_source_files_properties(
         src/miniaudio_impl.c
-        PROPERTIES COMPILE_OPTIONS "-O3;-w"
+        PROPERTIES COMPILE_OPTIONS "${OVERDOSE_OPT_FLAGS};-w"
     )
+endif()
+
+if(UNIX AND NOT ANDROID)
+    find_package(Threads REQUIRED)
+    target_link_libraries(overdose_core PUBLIC Threads::Threads)
 endif()
 
 if(OVERDOSE_ENABLE_SOXR)

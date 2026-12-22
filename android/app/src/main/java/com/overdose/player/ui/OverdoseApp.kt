@@ -2,11 +2,17 @@ package com.overdose.player.ui
 
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +40,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -78,14 +87,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
@@ -108,6 +125,8 @@ import com.overdose.player.ui.theme.SurfaceCard
 import com.overdose.player.ui.theme.SurfaceElevated
 import com.overdose.player.ui.theme.TextPrimary
 import com.overdose.player.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -123,6 +142,7 @@ fun OverdoseApp(
     var showStemsSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showLyricsSheet by remember { mutableStateOf(false) }
+    var showSignalPathSheet by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -132,12 +152,13 @@ fun OverdoseApp(
         if (showNowPlaying && state.currentTrack != null) {
             NowPlayingScreen(
                 state = state,
+                positionMsFlow = viewModel.positionMs,
                 onCollapse = { showNowPlaying = false },
                 onTogglePlayPause = { viewModel.togglePlayPause() },
                 onPrevious = { viewModel.playPrevious() },
                 onNext = { viewModel.playNext() },
                 onSeekCommit = { viewModel.seekToFraction(it) },
-                onToggleExclusive = { viewModel.toggleExclusiveMode() },
+                onOpenSignalPath = { showSignalPathSheet = true },
                 onOpenStems = { showStemsSheet = true },
                 onOpenSpeed = { showSpeedSheet = true },
                 onOpenLyrics = {
@@ -150,6 +171,7 @@ fun OverdoseApp(
         } else {
             LibraryScreen(
                 state = state,
+                positionMsFlow = viewModel.positionMs,
                 filteredTracks = viewModel.filteredTracks(),
                 onSearchChange = { viewModel.setSearchQuery(it) },
                 onFormatSelect = { viewModel.setFormatFilter(it) },
@@ -161,8 +183,23 @@ fun OverdoseApp(
                 onRequestPermission = onRequestAudioPermission,
                 onOpenNowPlaying = { showNowPlaying = true },
                 onTogglePlayPause = { viewModel.togglePlayPause() },
+                onNext = { viewModel.playNext() },
                 onOpenStems = { showStemsSheet = true }
             )
+        }
+
+        if (showSignalPathSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { showSignalPathSheet = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = SurfaceCard,
+                contentColor = TextPrimary
+            ) {
+                SignalPathSheetContent(
+                    state = state,
+                    onToggleExclusive = { viewModel.toggleExclusiveMode() }
+                )
+            }
         }
 
         if (showStemsSheet) {
@@ -175,16 +212,14 @@ fun OverdoseApp(
                 StemsSheetContent(
                     state = state,
                     onSelectQuality = { viewModel.selectStemQuality(it) },
+                    onDownloadModel = { viewModel.downloadAiModel() },
+                    onDeleteModel = { viewModel.deleteAiModel() },
                     onSeparateCurrentTrack = { viewModel.separateCurrentTrack() },
                     onToggleStemMode = { viewModel.toggleStemMode(it) },
                     onApplyPreset = { viewModel.applyStemPreset(it) },
                     onGainChange = { idx, g -> viewModel.setStemGain(idx, g) },
                     onToggleMute = { viewModel.toggleStemMute(it) },
-                    onToggleSolo = { viewModel.toggleStemSolo(it) },
-                    onRunDemoStems = {
-                        viewModel.startDemoStemMixer()
-                        showNowPlaying = true
-                    }
+                    onToggleSolo = { viewModel.toggleStemSolo(it) }
                 )
             }
         }
@@ -214,6 +249,7 @@ fun OverdoseApp(
             ) {
                 LyricsSheetContent(
                     state = state,
+                    positionMsFlow = viewModel.positionMs,
                     onRetryFetch = { viewModel.fetchLyricsForCurrentTrack() },
                     onSeekToMs = { viewModel.seekToMs(it) }
                 )
@@ -225,6 +261,7 @@ fun OverdoseApp(
 @Composable
 private fun LibraryScreen(
     state: PlayerUiState,
+    positionMsFlow: StateFlow<Long>,
     filteredTracks: List<LocalTrack>,
     onSearchChange: (String) -> Unit,
     onFormatSelect: (String) -> Unit,
@@ -233,9 +270,13 @@ private fun LibraryScreen(
     onRequestPermission: () -> Unit,
     onOpenNowPlaying: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit,
     onOpenStems: () -> Unit
 ) {
     val formats = listOf("Все", "FLAC", "MP3", "WAV", "OGG")
+    val recentTracks = remember(filteredTracks, state.searchQuery) {
+        if (state.searchQuery.isBlank() && filteredTracks.size >= 3) filteredTracks.take(6) else emptyList()
+    }
 
     Column(
         modifier = Modifier
@@ -243,10 +284,11 @@ private fun LibraryScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
+        // Header (Apple Music / LANE clean minimalist typography + engine pill)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -254,18 +296,29 @@ private fun LibraryScreen(
                 Text(
                     text = "Overdose",
                     color = TextPrimary,
-                    fontSize = 26.sp,
+                    fontSize = 28.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp
+                    letterSpacing = (-0.7).sp
                 )
-                Text(
-                    text = buildEngineBadge(state),
-                    color = AccentCyan,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(AccentMint)
+                    )
+                    Text(
+                        text = buildEngineBadge(state),
+                        color = AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(
                     shape = CircleShape,
                     color = SurfaceElevated,
@@ -275,7 +328,7 @@ private fun LibraryScreen(
                         imageVector = Icons.Rounded.Tune,
                         contentDescription = "Stems",
                         tint = AccentViolet,
-                        modifier = Modifier.padding(10.dp).size(20.dp)
+                        modifier = Modifier.padding(11.dp).size(20.dp)
                     )
                 }
                 Surface(
@@ -287,24 +340,25 @@ private fun LibraryScreen(
                         imageVector = Icons.Rounded.FolderOpen,
                         contentDescription = "Выбрать файл",
                         tint = Color(0xFF04120A),
-                        modifier = Modifier.padding(10.dp).size(20.dp)
+                        modifier = Modifier.padding(11.dp).size(20.dp)
                     )
                 }
             }
         }
 
+        // Frosted search pill
         OutlinedTextField(
             value = state.searchQuery,
             onValueChange = onSearchChange,
             placeholder = { Text("Поиск по трекам и артистам", color = TextSecondary, fontSize = 14.sp) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary) },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedContainerColor = SurfaceCard,
                 unfocusedContainerColor = SurfaceCard,
-                focusedBorderColor = AccentMint.copy(alpha = 0.6f),
-                unfocusedBorderColor = Color.Transparent,
+                focusedBorderColor = AccentMint.copy(alpha = 0.55f),
+                unfocusedBorderColor = Color.White.copy(alpha = 0.05f),
                 focusedTextColor = TextPrimary,
                 unfocusedTextColor = TextPrimary
             ),
@@ -313,7 +367,7 @@ private fun LibraryScreen(
                 .padding(horizontal = 20.dp)
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         LazyRow(
             contentPadding = PaddingValues(horizontal = 20.dp),
@@ -324,7 +378,7 @@ private fun LibraryScreen(
                 FilterChip(
                     selected = selected,
                     onClick = { onFormatSelect(fmt) },
-                    label = { Text(fmt, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
+                    label = { Text(fmt, fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
                     shape = RoundedCornerShape(50),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = SurfaceCard,
@@ -342,16 +396,14 @@ private fun LibraryScreen(
                 text = state.statusMessage,
                 color = AccentCyan,
                 fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
             )
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (filteredTracks.isEmpty()) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(32.dp),
+                    modifier = Modifier.fillMaxSize().padding(32.dp),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -370,9 +422,10 @@ private fun LibraryScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "FLAC, MP3, WAV, OGG · SoX VHQ · Oboe AAudio · Разбивка на стемы и тексты песен.",
+                        text = "FLAC, MP3, WAV, OGG · SoX VHQ · Oboe AAudio · NEON · HTDemucs AI",
                         color = TextSecondary,
-                        fontSize = 13.sp
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(18.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -382,25 +435,60 @@ private fun LibraryScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentMint, contentColor = Color(0xFF04120A)),
                                 shape = RoundedCornerShape(50)
                             ) {
-                                Text("Сканировать телефон", fontWeight = FontWeight.SemiBold)
+                                Text("Сканировать", fontWeight = FontWeight.SemiBold)
                             }
                         }
-                        OutlinedButton(
-                            onClick = onPickAudioFile,
-                            shape = RoundedCornerShape(50)
-                        ) {
+                        OutlinedButton(onClick = onPickAudioFile, shape = RoundedCornerShape(50)) {
                             Text("Выбрать файл", color = TextPrimary)
                         }
                     }
                 }
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    contentPadding = PaddingValues(bottom = 12.dp)
                 ) {
+                    if (recentTracks.isNotEmpty()) {
+                        item(key = "recent_header") {
+                            Text(
+                                text = "Недавние",
+                                color = TextPrimary,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 10.dp)
+                            )
+                        }
+                        item(key = "recent_carousel") {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(recentTracks, key = { "rec_${it.id}" }) { track ->
+                                    RecentAlbumCard(
+                                        track = track,
+                                        isActive = state.currentTrack?.id == track.id,
+                                        onClick = { onTrackClick(track) }
+                                    )
+                                }
+                            }
+                        }
+                        item(key = "all_tracks_header") {
+                            Text(
+                                text = "Все треки (${filteredTracks.size})",
+                                color = TextPrimary,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp)
+                            )
+                        }
+                    }
+
                     items(filteredTracks, key = { it.id }) { track ->
-                        val isActive = state.currentTrack?.id == track.id
-                        TrackRow(track = track, isActive = isActive, onClick = { onTrackClick(track) })
+                        TrackRow(
+                            track = track,
+                            isActive = state.currentTrack?.id == track.id,
+                            onClick = { onTrackClick(track) },
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+                        )
                     }
                 }
             }
@@ -409,29 +497,92 @@ private fun LibraryScreen(
         if (state.currentTrack != null) {
             MiniPlayerBar(
                 state = state,
+                positionMsFlow = positionMsFlow,
                 onClick = onOpenNowPlaying,
-                onTogglePlayPause = onTogglePlayPause
+                onTogglePlayPause = onTogglePlayPause,
+                onNext = onNext
             )
         }
     }
 }
 
 @Composable
-private fun TrackRow(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) {
-    Row(
+private fun RecentAlbumCard(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) {
+    Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (isActive) SurfaceElevated else Color.Transparent)
+            .width(132.dp)
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(132.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .border(
+                    width = if (isActive) 1.5.dp else 1.dp,
+                    color = if (isActive) AccentMint else Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(16.dp)
+                )
+        ) {
+            TrackArtwork(
+                track = track,
+                modifier = Modifier.fillMaxSize(),
+                targetPx = 320,
+                iconSize = 36.dp
+            )
+            if (isActive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(AccentMint),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = Color(0xFF04120A), modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = track.title,
+            color = if (isActive) AccentMint else TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = track.artist,
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TrackRow(
+    track: LocalTrack,
+    isActive: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (isActive) SurfaceElevated.copy(alpha = 0.9f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center
+                .size(50.dp)
+                .clip(RoundedCornerShape(11.dp))
         ) {
             TrackArtwork(
                 track = track,
@@ -439,11 +590,7 @@ private fun TrackRow(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) 
                 targetPx = 192,
                 fallbackIcon = if (isActive) Icons.Rounded.GraphicEq else Icons.Rounded.MusicNote,
                 fallbackTint = if (isActive) AccentMint else TextSecondary,
-                iconSize = 22.dp,
-                fallbackBrush = Brush.linearGradient(
-                    if (isActive) listOf(AccentMint.copy(alpha = 0.35f), AccentCyan.copy(alpha = 0.25f))
-                    else listOf(SurfaceCard, SurfaceElevated)
-                )
+                iconSize = 22.dp
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
@@ -452,7 +599,7 @@ private fun TrackRow(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) 
                 text = track.title,
                 color = if (isActive) AccentMint else TextPrimary,
                 fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -488,44 +635,47 @@ private fun TrackRow(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) 
 @Composable
 private fun MiniPlayerBar(
     state: PlayerUiState,
+    positionMsFlow: StateFlow<Long>,
     onClick: () -> Unit,
-    onTogglePlayPause: () -> Unit
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit
 ) {
     val track = state.currentTrack ?: return
-    val progress = if (state.durationMs > 0L) {
-        (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val context = LocalContext.current
+    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
+        value = AlbumArtLoader.load(context, track, targetPx = 160)
+    }
+    val tintColor by animateColorAsState(
+        targetValue = artworkData?.ambientColor ?: SurfaceElevated,
+        animationSpec = tween(400),
+        label = "miniTint"
+    )
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 10.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(SurfaceElevated)
-            .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(tintColor.copy(alpha = 0.95f), SurfaceElevated.copy(alpha = 0.96f))
+                )
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(10.dp))
             ) {
-                TrackArtwork(
-                    track = track,
-                    modifier = Modifier.fillMaxSize(),
-                    targetPx = 160,
-                    fallbackIcon = Icons.Rounded.Album,
-                    fallbackTint = TextPrimary,
-                    iconSize = 22.dp,
-                    fallbackBrush = Brush.linearGradient(listOf(AccentMint.copy(alpha = 0.3f), AccentCyan.copy(alpha = 0.3f)))
-                )
+                TrackArtwork(track = track, modifier = Modifier.fillMaxSize(), targetPx = 160)
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -539,7 +689,7 @@ private fun MiniPlayerBar(
                 )
                 Text(
                     text = "${track.artist} · ${track.formatTag}",
-                    color = TextSecondary,
+                    color = TextPrimary.copy(alpha = 0.68f),
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -553,40 +703,47 @@ private fun MiniPlayerBar(
                     modifier = Modifier.size(28.dp)
                 )
             }
+            IconButton(onClick = onNext) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipNext,
+                    contentDescription = "Next",
+                    tint = TextPrimary.copy(alpha = 0.85f),
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
-        LinearProgressIndicator(
-            progress = { progress },
-            color = AccentMint,
-            trackColor = Color.White.copy(alpha = 0.08f),
-            modifier = Modifier.fillMaxWidth().height(2.5.dp)
-        )
+        // Isolated composable reading positionMsFlow so ONLY this 2.5dp hairline recomposes!
+        MiniProgressHairline(positionMsFlow = positionMsFlow, durationMs = state.durationMs)
     }
+}
+
+@Composable
+private fun MiniProgressHairline(positionMsFlow: StateFlow<Long>, durationMs: Long) {
+    val posMs by positionMsFlow.collectAsState()
+    val progress = if (durationMs > 0L) (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    LinearProgressIndicator(
+        progress = { progress },
+        color = AccentMint,
+        trackColor = Color.White.copy(alpha = 0.10f),
+        modifier = Modifier.fillMaxWidth().height(2.5.dp)
+    )
 }
 
 @Composable
 private fun NowPlayingScreen(
     state: PlayerUiState,
+    positionMsFlow: StateFlow<Long>,
     onCollapse: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onSeekCommit: (Float) -> Unit,
-    onToggleExclusive: () -> Unit,
+    onOpenSignalPath: () -> Unit,
     onOpenStems: () -> Unit,
     onOpenSpeed: () -> Unit,
     onOpenLyrics: () -> Unit
 ) {
     val track = state.currentTrack ?: return
-    val liveProgress = if (state.durationMs > 0L) {
-        (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-
-    // Smooth seek without spamming C++ seekFrame during drag (zero crackles!)
-    var isDragging by remember { mutableStateOf(false) }
-    var dragProgress by remember { mutableFloatStateOf(liveProgress) }
-    val displayProgress = if (isDragging) dragProgress else liveProgress
-    val displayPosMs = if (isDragging) (dragProgress * state.durationMs).toLong() else state.positionMs
-
     val context = LocalContext.current
     val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
         value = AlbumArtLoader.load(context, track, targetPx = 768)
@@ -596,24 +753,52 @@ private fun NowPlayingScreen(
         animationSpec = tween(durationMillis = 450),
         label = "ambientGlow"
     )
+    // Tactile Apple Music artwork spring scaling (smaller when paused, full when playing)
+    val artScale by animateFloatAsState(
+        targetValue = if (state.isPlaying) 1.0f else 0.90f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "artScale"
+    )
+    var swipeOffset by remember { mutableFloatStateOf(0f) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(topAmbient, ObsidianBg, Color(0xFF07090D))
-                )
+    Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
+        // Hardware-accelerated blurred full-bleed artwork backdrop (Apple Music / Symfonium style)
+        val bmp = artworkData?.bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .scale(1.25f)
+                    .blur(75.dp)
+                    .alpha(0.46f)
             )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    ) {
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            topAmbient.copy(alpha = 0.65f),
+                            ObsidianBg.copy(alpha = 0.72f),
+                            Color(0xFF06080B).copy(alpha = 0.94f)
+                        )
+                    )
+                )
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Top bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -623,7 +808,7 @@ private fun NowPlayingScreen(
                     Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Назад", tint = TextPrimary, modifier = Modifier.size(30.dp))
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("СЕЙЧАС ИГРАЕТ", color = TextSecondary, fontSize = 10.sp, letterSpacing = 1.5.sp)
+                    Text("СЕЙЧАС ИГРАЕТ", color = TextPrimary.copy(alpha = 0.65f), fontSize = 10.sp, letterSpacing = 1.6.sp)
                     Text(
                         text = if (state.isStemModeActive) "4-STEMS · ${state.selectedStemQuality.title.uppercase()}" else "OVERDOSE ENGINE",
                         color = if (state.isStemModeActive) AccentViolet else AccentMint,
@@ -632,31 +817,41 @@ private fun NowPlayingScreen(
                     )
                 }
                 Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (state.exclusiveMode) AccentCyan.copy(alpha = 0.18f) else SurfaceElevated,
-                    modifier = Modifier.clickable { onToggleExclusive() }
+                    shape = CircleShape,
+                    color = Color.White.copy(alpha = 0.10f),
+                    modifier = Modifier.clickable { onOpenSignalPath() }
                 ) {
-                    Text(
-                        text = if (state.exclusiveMode) "EXCL" else "SHRD",
-                        color = if (state.exclusiveMode) AccentCyan else TextSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = "Тракт сигнала",
+                        tint = if (state.exclusiveMode) AccentCyan else AccentMint,
+                        modifier = Modifier.padding(9.dp).size(18.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Large rounded artwork card with swipe-to-skip gesture
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.84f)
+                    .fillMaxWidth(0.86f)
                     .aspectRatio(1f)
-                    .clip(RoundedCornerShape(24.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp)),
+                    .scale(artScale)
+                    .clip(RoundedCornerShape(26.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp))
+                    .pointerInput(track.id) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (swipeOffset < -120f) onNext()
+                                else if (swipeOffset > 120f) onPrevious()
+                                swipeOffset = 0f
+                            },
+                            onHorizontalDrag = { _, dragAmount -> swipeOffset += dragAmount }
+                        )
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                val bmp = artworkData?.bitmap
                 if (bmp != null) {
                     Image(
                         bitmap = bmp.asImageBitmap(),
@@ -668,28 +863,14 @@ private fun NowPlayingScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(
-                                Brush.linearGradient(
-                                    colors = listOf(Color(0xFF1A2935), Color(0xFF121822), Color(0xFF1B152B))
-                                )
-                            ),
+                            .background(Brush.linearGradient(listOf(Color(0xFF1A2935), Color(0xFF121822), Color(0xFF1B152B)))),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Album,
-                            contentDescription = null,
-                            tint = AccentCyan.copy(alpha = 0.55f),
-                            modifier = Modifier.size(106.dp)
-                        )
+                        Icon(Icons.Rounded.Album, contentDescription = null, tint = AccentCyan.copy(alpha = 0.55f), modifier = Modifier.size(110.dp))
                     }
                 }
                 if (state.isLoading) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.45f)),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = AccentMint)
                     }
                 }
@@ -697,19 +878,20 @@ private fun NowPlayingScreen(
 
             Spacer(modifier = Modifier.height(22.dp))
 
+            // Title & artist
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = track.title,
                     color = TextPrimary,
-                    fontSize = 22.sp,
+                    fontSize = 23.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = track.artist,
-                    color = TextSecondary,
+                    color = TextPrimary.copy(alpha = 0.72f),
                     fontSize = 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -718,21 +900,26 @@ private fun NowPlayingScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            // Clickable Signal Path Glass Pill (opens Signal Path Inspector)
             Surface(
                 shape = RoundedCornerShape(50),
-                color = SurfaceElevated,
-                modifier = Modifier.fillMaxWidth()
+                color = Color.White.copy(alpha = 0.09f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
+                    .clickable { onOpenSignalPath() }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = AccentMint, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = AccentMint, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = buildSignalPathText(state, track),
-                        color = TextPrimary,
+                        color = TextPrimary.copy(alpha = 0.92f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -741,41 +928,30 @@ private fun NowPlayingScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            SlimSpotifySlider(
-                value = displayProgress,
-                onValueChange = {
-                    isDragging = true
-                    dragProgress = it
-                },
-                onValueChangeFinished = {
-                    onSeekCommit(dragProgress)
-                    isDragging = false
-                },
-                activeColor = AccentMint,
-                thumbColor = TextPrimary,
-                inactiveColor = Color.White.copy(alpha = 0.14f),
-                modifier = Modifier.fillMaxWidth()
+            // Isolated 120Hz Interactive Waveform Seekbar (Symfonium / SoundCloud style!)
+            WaveformSeekSection(
+                peaks = state.waveformPeaks,
+                positionMsFlow = positionMsFlow,
+                durationMs = state.durationMs,
+                onSeekCommit = onSeekCommit
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(formatTimeMs(displayPosMs), color = TextSecondary, fontSize = 12.sp)
-                Text(formatTimeMs(state.durationMs), color = TextSecondary, fontSize = 12.sp)
-            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // Transport controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий", tint = TextPrimary, modifier = Modifier.size(34.dp))
+                IconButton(onClick = onPrevious, modifier = Modifier.size(54.dp)) {
+                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий", tint = TextPrimary, modifier = Modifier.size(36.dp))
                 }
                 Box(
                     modifier = Modifier
-                        .size(70.dp)
+                        .size(72.dp)
                         .clip(CircleShape)
                         .background(TextPrimary)
                         .clickable { onTogglePlayPause() },
@@ -785,25 +961,25 @@ private fun NowPlayingScreen(
                         imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = "Play/Pause",
                         tint = ObsidianBg,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(38.dp)
                     )
                 }
-                IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий", tint = TextPrimary, modifier = Modifier.size(34.dp))
+                IconButton(onClick = onNext, modifier = Modifier.size(54.dp)) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий", tint = TextPrimary, modifier = Modifier.size(36.dp))
                 }
             }
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // 3 compact bottom pills: Speed | Lyrics | Stems
+            // Bottom frosted pills: Speed | Lyrics | Stems
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (state.playbackSpeed != 1.0f) AccentCyan.copy(alpha = 0.20f) else SurfaceCard,
-                    modifier = Modifier.weight(1f).clickable { onOpenSpeed() }
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (state.playbackSpeed != 1.0f) AccentCyan.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).clickable { onOpenSpeed() }
                 ) {
                     Row(
                         modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
@@ -822,9 +998,9 @@ private fun NowPlayingScreen(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (state.lyrics.lines.isNotEmpty()) AccentMint.copy(alpha = 0.18f) else SurfaceCard,
-                    modifier = Modifier.weight(1f).clickable { onOpenLyrics() }
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (state.lyrics.lines.isNotEmpty()) AccentMint.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f),
+                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).clickable { onOpenLyrics() }
                 ) {
                     Row(
                         modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
@@ -838,9 +1014,9 @@ private fun NowPlayingScreen(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (state.isStemModeActive) AccentViolet.copy(alpha = 0.30f) else AccentViolet.copy(alpha = 0.16f),
-                    modifier = Modifier.weight(1.2f).clickable { onOpenStems() }
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (state.isStemModeActive) AccentViolet.copy(alpha = 0.36f) else AccentViolet.copy(alpha = 0.20f),
+                    modifier = Modifier.weight(1.15f).clip(RoundedCornerShape(16.dp)).clickable { onOpenStems() }
                 ) {
                     Row(
                         modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
@@ -858,21 +1034,171 @@ private fun NowPlayingScreen(
 }
 
 @Composable
+private fun WaveformSeekSection(
+    peaks: List<Float>,
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    onSeekCommit: (Float) -> Unit
+) {
+    val livePosMs by positionMsFlow.collectAsState()
+    val liveFraction = if (durationMs > 0L) (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(liveFraction) }
+    val displayFraction = if (isDragging) dragFraction else liveFraction
+    val displayMs = if (isDragging) (dragFraction * durationMs).toLong() else livePosMs
+
+    val fallbackBars = remember {
+        List(72) { idx ->
+            val phase = idx / 72f
+            0.22f + 0.45f * kotlin.math.abs(kotlin.math.sin(phase * 18.0).toFloat()) *
+                (0.55f + 0.45f * kotlin.math.sin(phase * 3.14).toFloat())
+        }
+    }
+    val bars = if (peaks.size >= 16) peaks else fallbackBars
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .pointerInput(durationMs) {
+                    detectTapGestures { offset ->
+                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        onSeekCommit(frac)
+                    }
+                }
+                .pointerInput(durationMs) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        },
+                        onDragEnd = {
+                            onSeekCommit(dragFraction)
+                            isDragging = false
+                        },
+                        onDragCancel = { isDragging = false },
+                        onHorizontalDrag = { change, _ ->
+                            dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        }
+                    )
+                }
+        ) {
+            val count = bars.size
+            val slotW = size.width / count.toFloat()
+            val barW = (slotW * 0.56f).coerceAtLeast(2.dp.toPx())
+            val centerY = size.height * 0.5f
+
+            for (i in 0 until count) {
+                val barFrac = (i + 0.5f) / count.toFloat()
+                val amp = bars[i].coerceIn(0.08f, 1f)
+                val barH = (size.height * 0.90f * amp).coerceAtLeast(4.dp.toPx())
+                val x = i * slotW + (slotW - barW) * 0.5f
+                val y = centerY - barH * 0.5f
+                val played = barFrac <= displayFraction
+
+                drawRoundRect(
+                    color = if (played) AccentMint else Color.White.copy(alpha = 0.24f),
+                    topLeft = Offset(x, y),
+                    size = Size(barW, barH),
+                    cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(formatTimeMs(displayMs), color = TextPrimary.copy(alpha = 0.72f), fontSize = 12.sp)
+            Text(formatTimeMs(durationMs), color = TextPrimary.copy(alpha = 0.72f), fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun SignalPathSheetContent(
+    state: PlayerUiState,
+    onToggleExclusive: () -> Unit
+) {
+    val srcKhz = if (state.sourceSampleRate > 0) "${formatKhzCompact(state.sourceSampleRate)} кГц" else "—"
+    val outKhz = "${formatKhzCompact(state.outputSampleRate)} кГц"
+    val fmt = state.currentTrack?.formatTag ?: "PCM"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("Путь сигнала", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Сквозной нативный C++20-тракт Overdose", color = TextSecondary, fontSize = 12.sp)
+
+        Spacer(modifier = Modifier.height(2.dp))
+
+        SignalStepRow("1. Декодер", "$fmt · $srcKhz (streaming miniaudio, ~3 МБ RAM)")
+        SignalStepRow("2. Ресэмплер", if (state.hasSoxBackend) "libsoxr (SoX HQ streaming) → $outKhz" else "Cubic Hermite → $outKhz")
+        SignalStepRow("3. SIMD-ускорение", if (state.hasNeonSimd) "ARM64 NEON активен (SM8850)" else "Scalar fallback")
+        SignalStepRow("4. Вывод", "${state.outputDeviceName} · 32-bit float LowLatency")
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(SurfaceElevated)
+                .clickable { onToggleExclusive() }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("AAudio Exclusive (USB ЦАП)", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Обход системного микшера, если поддерживается", color = TextSecondary, fontSize = 11.sp)
+            }
+            Switch(
+                checked = state.exclusiveMode,
+                onCheckedChange = { onToggleExclusive() },
+                colors = SwitchDefaults.colors(checkedTrackColor = AccentCyan)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SignalStepRow(title: String, detail: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(SurfaceElevated.copy(alpha = 0.7f))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(detail, color = TextPrimary, fontSize = 12.sp, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
 private fun StemsSheetContent(
     state: PlayerUiState,
     onSelectQuality: (StemQualityUi) -> Unit,
+    onDownloadModel: () -> Unit,
+    onDeleteModel: () -> Unit,
     onSeparateCurrentTrack: () -> Unit,
     onToggleStemMode: (Boolean) -> Unit,
     onApplyPreset: (StemPresetUi) -> Unit,
     onGainChange: (Int, Float) -> Unit,
     onToggleMute: (Int) -> Unit,
-    onToggleSolo: (Int) -> Unit,
-    onRunDemoStems: () -> Unit
+    onToggleSolo: (Int) -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp)
+            .padding(horizontal = 18.dp)
             .padding(bottom = 26.dp)
     ) {
         Row(
@@ -880,12 +1206,7 @@ private fun StemsSheetContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "Разбивка на инструменты",
-                color = TextPrimary,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Text("Разбивка на инструменты", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             if (state.isStemModeActive) {
                 Switch(
                     checked = state.isStemModeActive,
@@ -897,9 +1218,82 @@ private fun StemsSheetContent(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Quality selector (Weak vs Mid vs Flagship OnePlus 15)
-        Text("Качество разбивки", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(modifier = Modifier.height(6.dp))
+        // HTDemucs v4 AI Model Card
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (state.isAiModelDownloaded) AccentMint.copy(alpha = 0.12f) else SurfaceElevated,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(
+                    1.dp,
+                    if (state.isAiModelDownloaded) AccentMint.copy(alpha = 0.35f) else AccentViolet.copy(alpha = 0.35f),
+                    RoundedCornerShape(14.dp)
+                )
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            imageVector = if (state.isAiModelDownloaded) Icons.Rounded.CheckCircle else Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (state.isAiModelDownloaded) AccentMint else AccentViolet,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Meta HTDemucs v4 (AI)",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = when {
+                                    state.isDownloadingModel -> "Загрузка: ${state.modelDownloadLabel}"
+                                    state.isAiModelDownloaded -> "Скачана · студийное разделение локально"
+                                    else -> "Нужна 1 раз для AI-режима (166 МБ)"
+                                },
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                    if (state.isAiModelDownloaded && !state.isDownloadingModel) {
+                        IconButton(onClick = onDeleteModel, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить модель", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+                    } else if (!state.isDownloadingModel) {
+                        Button(
+                            onClick = onDownloadModel,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = TextPrimary),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Скачать", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                if (state.isDownloadingModel) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { state.modelDownloadProgress.coerceIn(0f, 1f) },
+                        color = AccentViolet,
+                        trackColor = Color.White.copy(alpha = 0.1f),
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Quality selector (Fast DSP | AI Balanced | AI Studio)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -911,11 +1305,7 @@ private fun StemsSheetContent(
                     color = if (selected) AccentViolet.copy(alpha = 0.25f) else SurfaceElevated,
                     modifier = Modifier
                         .weight(1f)
-                        .border(
-                            width = 1.dp,
-                            color = if (selected) AccentViolet else Color.Transparent,
-                            shape = RoundedCornerShape(12.dp)
-                        )
+                        .border(1.dp, if (selected) AccentViolet else Color.Transparent, RoundedCornerShape(12.dp))
                         .clickable { onSelectQuality(tier) }
                 ) {
                     Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
@@ -923,16 +1313,15 @@ private fun StemsSheetContent(
                             text = tier.title,
                             color = if (selected) TextPrimary else TextSecondary,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                         Text(
-                            text = when (tier) {
-                                StemQualityUi.ECO -> "Слабые"
-                                StemQualityUi.BALANCED -> "Средние"
-                                StemQualityUi.STUDIO -> "Мощные"
-                            },
+                            text = tier.subtitle,
                             color = TextSecondary,
-                            fontSize = 10.sp
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -950,14 +1339,14 @@ private fun StemsSheetContent(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Разбиваем трек (${state.selectedStemQuality.title}): ${(state.separationProgress * 100).roundToInt()}%",
+                text = "${state.separationStage} · ${(state.separationProgress * 100).roundToInt()}%",
                 color = AccentCyan,
                 fontSize = 12.sp
             )
         } else {
             Button(
                 onClick = onSeparateCurrentTrack,
-                enabled = state.currentTrack != null && state.currentTrack.id != -99L,
+                enabled = state.currentTrack != null && state.currentTrack.id != -99L && !state.isDownloadingModel,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = TextPrimary),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -965,30 +1354,47 @@ private fun StemsSheetContent(
                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (state.isStemModeActive) "Пересчитать стемы (${state.selectedStemQuality.title})" else "Разбить текущий трек (${state.selectedStemQuality.title})",
+                    text = if (state.isStemModeActive) "Пересчитать (${state.selectedStemQuality.title})" else "Разбить трек (${state.selectedStemQuality.title})",
                     fontWeight = FontWeight.SemiBold
+                )
+            }
+            if (state.separationStage.isNotBlank()) {
+                Text(
+                    text = state.separationStage,
+                    color = AccentCyan,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(StemPresetUi.entries) { preset ->
+        // ALL 4 preset chips fit on ONE screen row without clipping!
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            StemPresetUi.entries.forEach { preset ->
                 val selected = state.activePreset == preset
-                FilterChip(
-                    selected = selected,
-                    onClick = { onApplyPreset(preset) },
-                    label = { Text(preset.label, fontWeight = FontWeight.SemiBold) },
+                Surface(
                     shape = RoundedCornerShape(50),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = SurfaceElevated,
-                        labelColor = TextSecondary,
-                        selectedContainerColor = AccentMint,
-                        selectedLabelColor = Color(0xFF04120A)
-                    ),
-                    border = null
-                )
+                    color = if (selected) AccentMint else SurfaceElevated,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onApplyPreset(preset) }
+                ) {
+                    Text(
+                        text = preset.label,
+                        color = if (selected) Color(0xFF04120A) else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        modifier = Modifier.padding(vertical = 9.dp, horizontal = 4.dp)
+                    )
+                }
             }
         }
 
@@ -996,9 +1402,7 @@ private fun StemsSheetContent(
 
         state.stems.forEach { stem ->
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -1028,13 +1432,7 @@ private fun StemsSheetContent(
                     color = if (stem.muted) DangerRed else SurfaceElevated,
                     modifier = Modifier.clickable { onToggleMute(stem.index) }
                 ) {
-                    Text(
-                        text = "M",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                    )
+                    Text("M", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Surface(
@@ -1042,25 +1440,8 @@ private fun StemsSheetContent(
                     color = if (stem.solo) AccentMint else SurfaceElevated,
                     modifier = Modifier.clickable { onToggleSolo(stem.index) }
                 ) {
-                    Text(
-                        text = "S",
-                        color = if (stem.solo) Color(0xFF04120A) else TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                    )
+                    Text("S", color = if (stem.solo) Color(0xFF04120A) else TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
                 }
-            }
-        }
-
-        if (state.currentTrack == null) {
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onRunDemoStems,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Тестовый 4-стемный сигнал (без файла)", color = TextSecondary)
             }
         }
     }
@@ -1081,20 +1462,9 @@ private fun SpeedSheetContent(
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp)
     ) {
-        Text(
-            text = "Скорость воспроизведения",
-            color = TextPrimary,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Text("Скорость воспроизведения", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
         Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = String.format(Locale.US, "Текущая: %.2fx", speed),
-            color = AccentCyan,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-
+        Text(String.format(Locale.US, "Текущая: %.2fx", speed), color = AccentCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         Spacer(modifier = Modifier.height(10.dp))
 
         SlimSpotifySlider(
@@ -1158,15 +1528,17 @@ private fun SpeedSheetContent(
 @Composable
 private fun LyricsSheetContent(
     state: PlayerUiState,
+    positionMsFlow: StateFlow<Long>,
     onRetryFetch: () -> Unit,
     onSeekToMs: (Long) -> Unit
 ) {
     val lyrics = state.lyrics
+    val posMs by positionMsFlow.collectAsState()
     val listState = rememberLazyListState()
 
-    val activeIndex = remember(lyrics.lines, state.positionMs) {
+    val activeIndex = remember(lyrics.lines, posMs) {
         if (lyrics.lines.isEmpty() || lyrics.lines.first().timeMs < 0L) -1
-        else lyrics.lines.indexOfLast { it.timeMs <= state.positionMs }
+        else lyrics.lines.indexOfLast { it.timeMs <= posMs }
     }
 
     LaunchedEffect(activeIndex) {
@@ -1212,14 +1584,10 @@ private fun LyricsSheetContent(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(
-                        text = lyrics.error ?: "Текст пока не загружен",
-                        color = TextSecondary,
-                        fontSize = 14.sp
-                    )
+                    Text(lyrics.error ?: "Текст пока не загружен", color = TextSecondary, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Поддерживаются локальные .lrc рядом с треком и автоматический поиск в открытой базе LRCLIB.",
+                        text = "Поддерживаются локальные .lrc и автопоиск LRCLIB.",
                         color = TextSecondary.copy(alpha = 0.7f),
                         fontSize = 12.sp
                     )
@@ -1237,12 +1605,12 @@ private fun LyricsSheetContent(
                             text = line.text,
                             color = when {
                                 isCurrent -> TextPrimary
-                                activeIndex >= 0 && idx < activeIndex -> TextSecondary.copy(alpha = 0.55f)
-                                else -> TextSecondary
+                                activeIndex >= 0 && idx < activeIndex -> TextSecondary.copy(alpha = 0.45f)
+                                else -> TextSecondary.copy(alpha = 0.72f)
                             },
-                            fontSize = if (isCurrent) 20.sp else 17.sp,
+                            fontSize = if (isCurrent) 22.sp else 17.sp,
                             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                            lineHeight = 26.sp,
+                            lineHeight = 28.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
@@ -1279,16 +1647,8 @@ private fun TrackArtwork(
             modifier = modifier
         )
     } else {
-        Box(
-            modifier = modifier.background(fallbackBrush),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = fallbackIcon,
-                contentDescription = null,
-                tint = fallbackTint,
-                modifier = Modifier.size(iconSize)
-            )
+        Box(modifier = modifier.background(fallbackBrush), contentAlignment = Alignment.Center) {
+            Icon(imageVector = fallbackIcon, contentDescription = null, tint = fallbackTint, modifier = Modifier.size(iconSize))
         }
     }
 }
@@ -1354,7 +1714,8 @@ private fun formatKhzCompact(hz: Int): String {
 
 private fun buildEngineBadge(state: PlayerUiState): String {
     val sox = if (state.hasSoxBackend) "SoX VHQ" else "Cubic"
-    return "$sox · ${state.outputDeviceName}"
+    val simd = if (state.hasNeonSimd) " · NEON" else ""
+    return "$sox · ${state.outputDeviceName}$simd"
 }
 
 private fun buildSignalPathText(state: PlayerUiState, track: LocalTrack): String {
@@ -1385,19 +1746,20 @@ fun OverdoseNowPlayingPreview() {
             state = PlayerUiState(
                 currentTrack = sampleTrack,
                 isPlaying = true,
-                positionMs = 82000L,
                 durationMs = 243000L,
                 sourceSampleRate = 44100,
                 outputSampleRate = 48000,
                 hasSoxBackend = true,
-                outputDeviceName = "Oboe AAudio (Shared)"
+                hasNeonSimd = true,
+                outputDeviceName = "Oboe AAudio"
             ),
+            positionMsFlow = remember { MutableStateFlow(82000L) },
             onCollapse = {},
             onTogglePlayPause = {},
             onPrevious = {},
             onNext = {},
             onSeekCommit = {},
-            onToggleExclusive = {},
+            onOpenSignalPath = {},
             onOpenStems = {},
             onOpenSpeed = {},
             onOpenLyrics = {}

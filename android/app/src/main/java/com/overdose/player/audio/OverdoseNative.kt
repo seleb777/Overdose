@@ -16,8 +16,30 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun loadTrack(path: String): Boolean =
         if (handle != 0L) nativeLoadTrack(handle, path) else false
 
+    fun extractWaveform(path: String, barCount: Int = 72): FloatArray =
+        nativeExtractWaveform(path, barCount)
+
     fun separateLoadedTrack(qualityTier: Int, cacheDir: String, trackKey: String): Boolean =
         if (handle != 0L) nativeSeparateLoadedTrack(handle, qualityTier, cacheDir, trackKey) else false
+
+    fun prepareAiMix(path: String): Long =
+        if (handle != 0L) nativePrepareAiMix(handle, path) else 0L
+
+    fun readAiChunkPlanar(startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean =
+        if (handle != 0L) nativeReadAiChunkPlanar(handle, startFrame, chunkFrames, outPlanar) else false
+
+    fun accumulateAiChunkPlanar(startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatArray): Boolean =
+        if (handle != 0L) nativeAccumulateAiChunkPlanar(handle, startFrame, chunkFrames, overlapFrames, stemsPlanar) else false
+
+    fun finalizeAiStems(cacheDir: String, trackKey: String): Boolean =
+        if (handle != 0L) nativeFinalizeAiStems(handle, cacheDir, trackKey) else false
+
+    fun loadCachedAiStems(cacheDir: String, trackKey: String): Boolean =
+        if (handle != 0L) nativeLoadCachedAiStems(handle, cacheDir, trackKey) else false
+
+    fun releaseAiStaging() {
+        if (handle != 0L) nativeReleaseAiStaging(handle)
+    }
 
     fun separationProgress(): Float =
         if (handle != 0L) nativeGetSeparationProgress(handle) else 0f
@@ -74,8 +96,10 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun hasSoxBackend(): Boolean =
         if (handle != 0L) nativeHasSoxBackend(handle) else false
 
+    fun hasNeonSimd(): Boolean = nativeHasNeonSimd()
+
     fun outputDeviceName(): String =
-        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe (standby)"
+        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe"
 
     fun setStemGain(stemIndex: Int, gain: Float) {
         if (handle != 0L) nativeSetStemGain(handle, stemIndex, gain)
@@ -106,7 +130,14 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeEnsureOutputStarted(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeStopOutput(handle: Long)
     private external fun nativeLoadTrack(handle: Long, path: String): Boolean
+    private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray
     private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
+    private external fun nativePrepareAiMix(handle: Long, path: String): Long
+    private external fun nativeReadAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean
+    private external fun nativeAccumulateAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatArray): Boolean
+    private external fun nativeFinalizeAiStems(handle: Long, cacheDir: String, trackKey: String): Boolean
+    private external fun nativeLoadCachedAiStems(handle: Long, cacheDir: String, trackKey: String): Boolean
+    private external fun nativeReleaseAiStaging(handle: Long)
     private external fun nativeGetSeparationProgress(handle: Long): Float
     private external fun nativeLoadDemoStems(handle: Long): Boolean
     private external fun nativePlay(handle: Long)
@@ -123,6 +154,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeIsPlaying(handle: Long): Boolean
     private external fun nativeIsStemModeActive(handle: Long): Boolean
     private external fun nativeHasSoxBackend(handle: Long): Boolean
+    private external fun nativeHasNeonSimd(): Boolean
     private external fun nativeGetOutputDeviceName(handle: Long): String
     private external fun nativeSetStemGain(handle: Long, stemIndex: Int, gain: Float)
     private external fun nativeSetStemMuted(handle: Long, stemIndex: Int, muted: Boolean)

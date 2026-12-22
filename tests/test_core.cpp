@@ -221,6 +221,69 @@ void testStemCache() {
 
 } // namespace
 
+void testStreamingAndWaveformAndAiStaging() {
+    const auto tempWav = std::filesystem::temp_directory_path() / "overdose_test_stream.wav";
+    const auto src = makeSineBuffer(44100, 22050, 440.0, 0.5f); // 0.5s stereo
+    expect(overdose::AudioDecoder::writeWavFile(tempWav, src).ok, "Write WAV for streaming test");
+
+    // 1. Waveform peaks extraction
+    std::vector<float> peaks;
+    expect(overdose::AudioDecoder::extractWaveformPeaks(tempWav, 32, peaks).ok, "extractWaveformPeaks must succeed");
+    expect(peaks.size() == 32, "Waveform peaks count must match barCount");
+    expect(peaks[10] >= 0.08f && peaks[10] <= 1.0f, "Waveform peaks must be normalized to [0.08, 1.0]");
+
+    // 2. Instant streaming playback + seek
+    overdose::AudioEngine engine(48000);
+    expect(engine.loadTrack(tempWav).ok, "Streaming loadTrack must succeed");
+    expect(engine.isStreamingMode(), "Engine must enter streaming mode on loadTrack");
+    expect(engine.totalFrames() >= 23800 && engine.totalFrames() <= 24200, "Estimated 48kHz totalFrames must be ~24000");
+
+    std::vector<float> out(512 * 2, 0.0f);
+    engine.play();
+    const std::size_t r1 = engine.render(out.data(), 512);
+    expect(r1 == 512, "Streaming render must deliver 512 frames");
+    expect(out[0] < 0.05f, "Streaming start must de-click ramp gently");
+
+    engine.seekFrame(12000);
+    expect(engine.cursorFrame() == 12000, "Seek cursor must update to 12000");
+
+    // 3. AI HTDemucs planar chunk round-trip
+    std::size_t aiFrames = 0;
+    expect(engine.prepareAiMix44100(tempWav, aiFrames).ok, "prepareAiMix44100 must succeed");
+    expect(aiFrames == 22050, "AI staging rate must be 44100 Hz");
+
+    constexpr std::size_t kChunk = 8192;
+    std::vector<float> inPlanar(2 * kChunk, 0.0f);
+    expect(engine.readAiChunkPlanar(0, kChunk, inPlanar.data()), "readAiChunkPlanar must succeed");
+
+    // Mock ONNX output [4, 2, kChunk] where 0=Drums, 1=Bass, 2=Other, 3=Vocals
+    std::vector<float> mockOut(4 * 2 * kChunk, 0.0f);
+    for (std::size_t i = 0; i < kChunk; ++i) {
+        mockOut[3 * 2 * kChunk + i] = 0.25f;
+        mockOut[3 * 2 * kChunk + kChunk + i] = 0.25f;
+    }
+    expect(engine.accumulateAiChunkPlanar(0, kChunk, 1024, mockOut.data()), "accumulateAiChunkPlanar must succeed");
+    expect(engine.accumulateAiChunkPlanar(kChunk - 1024, kChunk, 1024, mockOut.data()), "overlap accumulate must succeed");
+    expect(engine.accumulateAiChunkPlanar(2 * (kChunk - 1024), kChunk, 1024, mockOut.data()), "tail accumulate must succeed");
+
+    const auto aiCache = std::filesystem::temp_directory_path() / "overdose_test_ai_cache";
+    std::error_code ec;
+    std::filesystem::remove_all(aiCache, ec);
+    expect(engine.finalizeAiStems(aiCache, "unit_ai_01").ok, "finalizeAiStems must succeed");
+    expect(engine.isStemModeActive(), "Stem mode must activate after finalizeAiStems");
+
+    engine.stemMixer().applyPreset(overdose::StemPreset::Acapella);
+    engine.seekFrame(1000);
+    engine.play();
+    expect(engine.render(out.data(), 512) == 512, "Render finalized AI vocals stem");
+    expect(near(out[400 * 2], 0.25f, 0.02f), "Finalized ONNX index 3 must map to Vocals stem (0.25)");
+
+    expect(engine.loadCachedAiStems(aiCache, "unit_ai_01").ok, "loadCachedAiStems must succeed");
+
+    std::filesystem::remove_all(aiCache, ec);
+    std::filesystem::remove(tempWav, ec);
+}
+
 int main() {
     testWavAndMiniaudioDecodeRoundTrip();
     testSoxResampler();
@@ -228,6 +291,7 @@ int main() {
     testPlaybackSpeedModes();
     testStemSeparationTiers();
     testStemCache();
-    std::cout << "[PASS] All Overdose v0.3.0 core unit tests passed.\n";
+    testStreamingAndWaveformAndAiStaging();
+    std::cout << "[PASS] All Overdose v0.4.0 core unit tests passed.\n";
     return 0;
 }
