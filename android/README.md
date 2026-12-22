@@ -1,7 +1,35 @@
-# Overdose Android Layer
+# Overdose для Android · 0.5.0-beta01
 
-Android-оболочка над C++20-ядром `overdose_core`:
+Поддерживается arm64-v8a с Android 8 (API 26). Сборка использует JDK 17,
+SDK 35, NDK 29.0.14206865 и CMake 3.31.6. Команды для Windows из каталога android:
 
-- **Аудиовыход**: **Google Oboe** (AAudio `LowLatency` / `Exclusive` 32-bit float на Android 14–17 / ColorOS 17 + поддержка `AudioMixerAttributes` / `MIXER_BEHAVIOR_BIT_PERFECT` для USB ЦАП).
-- **JNI-мост**: `android/jni/overdose_jni.cpp` связывает Kotlin/Jetpack Compose с `overdose::AudioEngine` и `overdose::StemMixer`.
-- **UI**: Jetpack Compose + AGSL `RuntimeShader` (120 Гц, эстетика Persona 3 Reload / LANE, экран управления стемами `Vocals / Drums / Bass / Other`).
+```powershell
+.\gradlew.bat :app:assembleDebug :app:lintDebug
+.\gradlew.bat :app:assembleRelease
+```
+
+Вариант Debug устанавливается как **Overdose Preview** с идентификатором
+`com.overdose.player.preview`. Он хранит свою библиотеку, модель и кэш отдельно.
+Вариант Release сохраняет `com.overdose.player`. Он собирается без подписи.
+Для распространения подпишите его ключом публикации вне репозитория.
+
+## Аудиотракт
+
+Ядро передаёт в Oboe стерео float32. Стартовая частота — 48 кГц.
+AAudio Exclusive запрашивается опционально. При отказе возможен Shared.
+Проверяйте действующий режим в разделе «Путь сигнала». Сквозной bit-perfect
+по USB в этой версии не подтверждён.
+
+Eco работает локально без весов. Для двух AI-режимов приложение загружает
+[веса HTDemucs](https://huggingface.co/StemSplitio/htdemucs-onnx/blob/main/htdemucs_fp16weights.onnx)
+и проверяет SHA-256 перед использованием. Разделение идёт на устройстве.
+Память при разделении всё ещё зависит от длины записи. Поиск текста при
+отсутствии локальной копии передаёт название и исполнителя в LRCLIB.
+
+## Проверка на телефоне
+
+1. Установите Preview, оставив основную версию на месте. Проверьте запуск без разрешения на чтение медиатеки.
+2. Выберите WAV вручную. Смените моно на стерео, быстро перемотайте несколько раз, проверьте переход 1,5× → 1× и повтор после конца.
+3. Проверьте переключение треков при активном поиске и чтение файла с недоступного носителя.
+4. На короткой записи включите Eco, отключите и снова включите готовые стемы. Проверьте смену трека во время обработки.
+5. Если доступен внешний ЦАП, сравните фактический режим и поведение после отключения. Фоновая служба и управление через MediaSession в эту сборку не входят.

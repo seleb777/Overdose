@@ -4,124 +4,153 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private var handle: Long = nativeCreate(sampleRate)
 
     fun startOutput(exclusive: Boolean): Boolean =
-        if (handle != 0L) nativeStartOutput(handle, exclusive) else false
+        withSession(false) { nativeStartOutput(it, exclusive) }
 
     fun ensureOutputStarted(exclusive: Boolean): Boolean =
-        if (handle != 0L) nativeEnsureOutputStarted(handle, exclusive) else false
+        withSession(false) { nativeEnsureOutputStarted(it, exclusive) }
 
     fun stopOutput() {
-        if (handle != 0L) nativeStopOutput(handle)
+        withSession(Unit) { nativeStopOutput(it) }
     }
 
     fun loadTrack(path: String): Boolean =
-        if (handle != 0L) nativeLoadTrack(handle, path) else false
+        withSession(false) { nativeLoadTrack(it, path) }
 
     fun extractWaveform(path: String, barCount: Int = 72): FloatArray =
         nativeExtractWaveform(path, barCount)
 
     fun separateLoadedTrack(qualityTier: Int, cacheDir: String, trackKey: String): Boolean =
-        if (handle != 0L) nativeSeparateLoadedTrack(handle, qualityTier, cacheDir, trackKey) else false
+        withSession(false) { nativeSeparateLoadedTrack(it, qualityTier, cacheDir, trackKey) }
 
     fun prepareAiMix(path: String): Long =
-        if (handle != 0L) nativePrepareAiMix(handle, path) else 0L
+        withSession(0L) { nativePrepareAiMix(it, path) }
 
     fun readAiChunkPlanar(startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean =
-        if (handle != 0L) nativeReadAiChunkPlanar(handle, startFrame, chunkFrames, outPlanar) else false
+        withSession(false) { nativeReadAiChunkPlanar(it, startFrame, chunkFrames, outPlanar) }
 
     fun accumulateAiChunkPlanar(startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatArray): Boolean =
-        if (handle != 0L) nativeAccumulateAiChunkPlanar(handle, startFrame, chunkFrames, overlapFrames, stemsPlanar) else false
+        withSession(false) { nativeAccumulateAiChunkPlanar(it, startFrame, chunkFrames, overlapFrames, stemsPlanar) }
 
     fun finalizeAiStems(cacheDir: String, trackKey: String): Boolean =
-        if (handle != 0L) nativeFinalizeAiStems(handle, cacheDir, trackKey) else false
+        withSession(false) { nativeFinalizeAiStems(it, cacheDir, trackKey) }
 
     fun loadCachedAiStems(cacheDir: String, trackKey: String): Boolean =
-        if (handle != 0L) nativeLoadCachedAiStems(handle, cacheDir, trackKey) else false
+        withSession(false) { nativeLoadCachedAiStems(it, cacheDir, trackKey) }
 
     fun releaseAiStaging() {
-        if (handle != 0L) nativeReleaseAiStaging(handle)
+        withSession(Unit) { nativeReleaseAiStaging(it) }
     }
 
     fun separationProgress(): Float =
-        if (handle != 0L) nativeGetSeparationProgress(handle) else 0f
+        withSession(0f) { nativeGetSeparationProgress(it) }
 
     fun loadDemoStems(): Boolean =
-        if (handle != 0L) nativeLoadDemoStems(handle) else false
+        withSession(false) { nativeLoadDemoStems(it) }
 
     fun play() {
-        if (handle != 0L) nativePlay(handle)
+        withSession(Unit) { nativePlay(it) }
     }
 
     fun pause() {
-        if (handle != 0L) nativePause(handle)
+        withSession(Unit) { nativePause(it) }
     }
 
     fun stop() {
-        if (handle != 0L) nativeStop(handle)
+        withSession(Unit) { nativeStop(it) }
     }
 
     fun seekFrame(frame: Long) {
-        if (handle != 0L) nativeSeekFrame(handle, frame)
+        withSession(Unit) { nativeSeekFrame(it, frame) }
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        if (handle != 0L) nativeSetPlaybackSpeed(handle, speed)
+        withSession(Unit) { nativeSetPlaybackSpeed(it, speed) }
     }
 
     fun setPreservePitch(preserve: Boolean) {
-        if (handle != 0L) nativeSetPreservePitch(handle, preserve)
+        withSession(Unit) { nativeSetPreservePitch(it, preserve) }
     }
 
     fun setStemModeActive(enabled: Boolean) {
-        if (handle != 0L) nativeSetStemModeActive(handle, enabled)
+        withSession(Unit) { nativeSetStemModeActive(it, enabled) }
     }
 
     fun cursorFrame(): Long =
-        if (handle != 0L) nativeGetCursorFrame(handle) else 0L
+        withSession(0L) { nativeGetCursorFrame(it) }
 
     fun totalFrames(): Long =
-        if (handle != 0L) nativeGetTotalFrames(handle) else 0L
+        withSession(0L) { nativeGetTotalFrames(it) }
 
     fun sourceSampleRate(): Int =
-        if (handle != 0L) nativeGetSourceSampleRate(handle) else 0
+        withSession(0) { nativeGetSourceSampleRate(it) }
 
     fun outputSampleRate(): Int =
-        if (handle != 0L) nativeGetOutputSampleRate(handle) else 48000
+        withSession(48000) { nativeGetOutputSampleRate(it) }
 
     fun isPlaying(): Boolean =
-        if (handle != 0L) nativeIsPlaying(handle) else false
+        withSession(false) { nativeIsPlaying(it) }
 
     fun isStemModeActive(): Boolean =
-        if (handle != 0L) nativeIsStemModeActive(handle) else false
+        withSession(false) { nativeIsStemModeActive(it) }
 
     fun hasSoxBackend(): Boolean =
-        if (handle != 0L) nativeHasSoxBackend(handle) else false
+        withSession(false) { nativeHasSoxBackend(it) }
 
     fun hasNeonSimd(): Boolean = nativeHasNeonSimd()
 
     fun outputDeviceName(): String =
-        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe"
+        withSession("Oboe") { nativeGetOutputDeviceName(it) }
 
     fun setStemGain(stemIndex: Int, gain: Float) {
-        if (handle != 0L) nativeSetStemGain(handle, stemIndex, gain)
+        withSession(Unit) { nativeSetStemGain(it, stemIndex, gain) }
     }
 
     fun setStemMuted(stemIndex: Int, muted: Boolean) {
-        if (handle != 0L) nativeSetStemMuted(handle, stemIndex, muted)
+        withSession(Unit) { nativeSetStemMuted(it, stemIndex, muted) }
     }
 
     fun setStemSolo(stemIndex: Int, solo: Boolean) {
-        if (handle != 0L) nativeSetStemSolo(handle, stemIndex, solo)
+        withSession(Unit) { nativeSetStemSolo(it, stemIndex, solo) }
     }
 
     fun applyStemPreset(presetId: Int) {
-        if (handle != 0L) nativeApplyStemPreset(handle, presetId)
+        withSession(Unit) { nativeApplyStemPreset(it, presetId) }
+    }
+
+    // A JNI call owns a lease until native code returns, even if its coroutine
+    // has already been cancelled. Never block the UI waiting for DSP cleanup.
+    private val lifecycle = Any()
+    private var closing = false
+    private var leases = 0
+
+    private inline fun <T> withSession(fallback: T, call: (Long) -> T): T {
+        val session = synchronized(lifecycle) {
+            if (closing || handle == 0L) return fallback
+            leases++
+            handle
+        }
+        return try {
+            call(session)
+        } finally {
+            val dispose = synchronized(lifecycle) {
+                leases--
+                takeClosedHandle()
+            }
+            if (dispose != 0L) nativeDestroy(dispose)
+        }
+    }
+
+    private fun takeClosedHandle(): Long {
+        if (!closing || leases != 0) return 0L
+        return handle.also { handle = 0L }
     }
 
     fun release() {
-        if (handle != 0L) {
-            nativeDestroy(handle)
-            handle = 0L
+        val dispose = synchronized(lifecycle) {
+            closing = true
+            takeClosedHandle()
         }
+        if (dispose != 0L) nativeDestroy(dispose)
     }
 
     private external fun nativeCreate(sampleRate: Int): Long

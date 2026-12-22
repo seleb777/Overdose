@@ -89,16 +89,26 @@ object LyricsRepository {
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.3.0 (Android)")
+                setRequestProperty("User-Agent", "OverdosePlayer/0.5 (Android)")
             }
 
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                error("Текст не найден в LRCLIB (HTTP $code)")
+            val body = try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("Текст не найден в LRCLIB (HTTP $code)")
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                    val buffer = CharArray(4096)
+                    buildString {
+                        while (true) {
+                            val n = reader.read(buffer)
+                            if (n < 0) break
+                            check(length + n <= 2_000_000) { "Слишком большой ответ LRCLIB" }
+                            append(buffer, 0, n)
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
             }
-
-            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            conn.disconnect()
 
             val jsonObj = if (body.trimStart().startsWith("[")) {
                 val arr = org.json.JSONArray(body)

@@ -40,7 +40,7 @@ private:
 
     mutable std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
-    AudioEngine* engine_ = nullptr;
+    std::atomic<AudioEngine*> engine_{nullptr};
     AudioOutputConfig lastConfig_{};
     std::atomic<bool> running_{false};
     std::atomic<std::uint32_t> activeSampleRate_{0};

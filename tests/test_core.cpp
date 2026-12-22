@@ -1,6 +1,9 @@
 #include "overdose/audio_engine.hpp"
 #include "overdose/audio_output.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -284,7 +287,105 @@ void testStreamingAndWaveformAndAiStaging() {
     std::filesystem::remove(tempWav, ec);
 }
 
+namespace {
+std::size_t drain(overdose::AudioEngine& engine) {
+    std::size_t total = 0;
+    float block[512]{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (engine.state() == overdose::PlaybackState::Playing) {
+        expect(std::chrono::steady_clock::now() < deadline, "render should reach EOF");
+        const auto n = engine.render(block, 256);
+        total += n;
+        if (!n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return total;
+}
+
+void testStreamBoundaries() {
+    using namespace overdose;
+    const auto path = std::filesystem::temp_directory_path() / "overdose_stream_edges.wav";
+    for (unsigned rate : {8000u, 16000u, 22050u, 32000u, 44100u, 48000u,
+                          88200u, 96000u, 176400u, 192000u, 384000u}) {
+        expect(AudioDecoder::writeWavFile(path, makeConstantBuffer(rate, 2 * rate, 0.25f)).ok, "write rate test");
+        AudioEngine engine(48000);
+        expect(engine.loadTrack(path).ok, "load rate test");
+        engine.play();
+        expect(drain(engine) == 96000, "resampling must preserve the complete two seconds");
+    }
+
+    auto mono = makeConstantBuffer(48000, 24000, 0.25f);
+    mono.format.channels = 1;
+    std::fill(mono.samples.begin() + 24000, mono.samples.end(), -0.25f);
+    expect(AudioDecoder::writeWavFile(path, mono).ok, "write mono");
+    for (float speed : {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f}) {
+        AudioEngine engine(48000);
+        expect(engine.loadTrack(path).ok && engine.outputChannels() == 2, "stereo output for mono track");
+        engine.setPlaybackSpeed(speed);
+        engine.play();
+        expect(drain(engine) == static_cast<std::size_t>(48000 / speed), "pitch lock must render the last window");
+        engine.play();
+        expect(drain(engine) == static_cast<std::size_t>(48000 / speed), "play after EOF rewinds");
+    }
+    {
+        AudioEngine engine;
+        expect(engine.loadTrack(path).ok, "load seek test");
+        float out[1024];
+        std::fill_n(out, 1024, 5.f);
+        engine.play();
+        expect(engine.render(out, 512) == 512, "first block");
+        for (size_t i = 0; i < 1024; i += 2)
+            expect(out[i] == out[i+1] && out[i] <= 0.25f, "mono should fill both channels");
+        engine.seekFrame(3000);
+        engine.seekFrame(36000);
+        bool heard = false;
+        for (int retry = 0; retry < 500 && !heard; ++retry) {
+            if (engine.render(out, 512)) {
+                expect(near(out[800], -0.25f), "stale samples after seek");
+                heard = true;
+            } else {
+                expect(engine.cursorFrame() == 36000 && out[800] == 0, "pre-seek silence must not advance cursor");
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        expect(heard, "seek should resume playback");
+    }
+    {
+        AudioEngine engine;
+        auto ramp = makeConstantBuffer(48000, 48000, 0);
+        for (size_t i = 0; i < 48000; ++i) ramp.samples[2*i] = ramp.samples[2*i+1] = i / 96000.f;
+        expect(AudioDecoder::writeWavFile(path, ramp).ok && engine.loadTrack(path).ok, "load ramp");
+        engine.setPlaybackSpeed(1.5f);
+        engine.play();
+        float out[1024];
+        expect(engine.render(out, 512) == 512, "prefetch ramp");
+        engine.setPlaybackSpeed(1.f);
+        expect(engine.render(out, 512) == 512 && std::lround(out[0] * 96000.f) == 768, "lost prefetched samples");
+    }
+    std::filesystem::remove(path);
+}
+
+void testStudioUnityGain() {
+    using namespace overdose;
+    auto tone = makeSineBuffer(48000, 48000, 440, 0.25f);
+    StemSeparationConfig cfg;
+    cfg.quality = StemQualityTier::Studio;
+    StemPack pack;
+    expect(StemSeparator(cfg).separate(tone, pack).ok, "studio separation");
+    double ref = 0, error = 0;
+    for (size_t i = 8192; i < 88000; ++i) {
+        double sum = 0;
+        for (const auto& stem : pack.stems) sum += stem.samples[i];
+        double d = sum - tone.samples[i];
+        error += d * d;
+        ref += tone.samples[i] * tone.samples[i];
+    }
+    expect(std::sqrt(error/ref) < 0.001, "Studio stem sum must reconstruct steady sine");
+}
+} // namespace
+
 int main() {
+    testStreamBoundaries();
+    testStudioUnityGain();
     testWavAndMiniaudioDecodeRoundTrip();
     testSoxResampler();
     testDeclickSeekAndStemMixerPresets();
@@ -292,6 +393,6 @@ int main() {
     testStemSeparationTiers();
     testStemCache();
     testStreamingAndWaveformAndAiStaging();
-    std::cout << "[PASS] All Overdose v0.4.0 core unit tests passed.\n";
+    std::cout << "[PASS] All Overdose core unit tests passed.\n";
     return 0;
 }

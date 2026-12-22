@@ -64,6 +64,7 @@ data class PlayerUiState(
     val exclusiveMode: Boolean = false,
     val playbackSpeed: Float = 1.0f,
     val preservePitch: Boolean = true,
+    val stemsReady: Boolean = false,
     val isStemModeActive: Boolean = false,
     val isSeparatingStems: Boolean = false,
     val separationProgress: Float = 0f,

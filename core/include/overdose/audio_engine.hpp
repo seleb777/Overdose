@@ -27,7 +27,7 @@ public:
     void setOutputSampleRate(std::uint32_t sampleRate) noexcept;
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
-    /// Starts playback in < 30 ms using ~3 MB RAM instead of decoding the entire track upfront.
+    /// Prefills a bounded stereo buffer without decoding the entire track.
     Result loadTrack(const std::filesystem::path& filePath);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
@@ -104,7 +104,7 @@ private:
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 
     static constexpr std::size_t kRingCapacityFrames = 131072; // ~2.73s @ 48 kHz (1 MB stereo float32)
-    static constexpr std::size_t kWorkWindowFrames = 16384;    // Working window for variable-speed OLA in streaming mode
+    static constexpr std::size_t kWorkWindowFrames = 32768;    // Working window for variable-speed OLA in streaming mode
 
     std::atomic<std::uint32_t> outputSampleRate_;
     static constexpr std::uint16_t outputChannels_ = 2;

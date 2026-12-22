@@ -1,6 +1,9 @@
 package com.overdose.player.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -82,7 +85,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -139,6 +141,7 @@ fun OverdoseApp(
 ) {
     val state by viewModel.uiState.collectAsState()
     var showNowPlaying by remember { mutableStateOf(false) }
+    BackHandler(enabled = showNowPlaying) { showNowPlaying = false }
     var showStemsSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showLyricsSheet by remember { mutableStateOf(false) }
@@ -172,7 +175,7 @@ fun OverdoseApp(
             LibraryScreen(
                 state = state,
                 positionMsFlow = viewModel.positionMs,
-                filteredTracks = viewModel.filteredTracks(),
+                filteredTracks = remember(state.tracks, state.searchQuery, state.selectedFormatFilter) { viewModel.filteredTracks() },
                 onSearchChange = { viewModel.setSearchQuery(it) },
                 onFormatSelect = { viewModel.setFormatFilter(it) },
                 onTrackClick = {
@@ -250,7 +253,7 @@ fun OverdoseApp(
                 LyricsSheetContent(
                     state = state,
                     positionMsFlow = viewModel.positionMs,
-                    onRetryFetch = { viewModel.fetchLyricsForCurrentTrack() },
+                    onRetryFetch = { viewModel.fetchLyricsForCurrentTrack(forceRefresh = true) },
                     onSeekToMs = { viewModel.seekToMs(it) }
                 )
             }
@@ -422,7 +425,7 @@ private fun LibraryScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "FLAC, MP3, WAV, OGG · SoX VHQ · Oboe AAudio · NEON · HTDemucs AI",
+                        text = "FLAC, MP3, WAV, OGG · SoX HQ · Oboe AAudio · NEON · HTDemucs AI",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center
@@ -642,9 +645,7 @@ private fun MiniPlayerBar(
 ) {
     val track = state.currentTrack ?: return
     val context = LocalContext.current
-    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
-        value = AlbumArtLoader.load(context, track, targetPx = 160)
-    }
+    val artworkData = rememberArtwork(context, track, 160)
     val tintColor by animateColorAsState(
         targetValue = artworkData?.ambientColor ?: SurfaceElevated,
         animationSpec = tween(400),
@@ -745,9 +746,7 @@ private fun NowPlayingScreen(
 ) {
     val track = state.currentTrack ?: return
     val context = LocalContext.current
-    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
-        value = AlbumArtLoader.load(context, track, targetPx = 768)
-    }
+    val artworkData = rememberArtwork(context, track, 768)
     val topAmbient by animateColorAsState(
         targetValue = artworkData?.ambientColor ?: Color(0xFF13222B),
         animationSpec = tween(durationMillis = 450),
@@ -1135,9 +1134,9 @@ private fun SignalPathSheetContent(
 
         Spacer(modifier = Modifier.height(2.dp))
 
-        SignalStepRow("1. Декодер", "$fmt · $srcKhz (streaming miniaudio, ~3 МБ RAM)")
-        SignalStepRow("2. Ресэмплер", if (state.hasSoxBackend) "libsoxr (SoX HQ streaming) → $outKhz" else "Cubic Hermite → $outKhz")
-        SignalStepRow("3. SIMD-ускорение", if (state.hasNeonSimd) "ARM64 NEON активен (SM8850)" else "Scalar fallback")
+        SignalStepRow("1. Декодер", "$fmt · $srcKhz (miniaudio · stereo float32)")
+        SignalStepRow("2. Ресэмплер", resamplerLabel(state) + " → " + outKhz)
+        SignalStepRow("3. SIMD-ускорение", if (state.hasNeonSimd) "Сборка ARM64 · NEON" else "Scalar fallback")
         SignalStepRow("4. Вывод", "${state.outputDeviceName} · 32-bit float LowLatency")
 
         Spacer(modifier = Modifier.height(4.dp))
@@ -1153,8 +1152,8 @@ private fun SignalPathSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("AAudio Exclusive (USB ЦАП)", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text("Обход системного микшера, если поддерживается", color = TextSecondary, fontSize = 11.sp)
+                Text("AAudio Exclusive", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Фактический режим указан в строке вывода", color = TextSecondary, fontSize = 11.sp)
             }
             Switch(
                 checked = state.exclusiveMode,
@@ -1198,6 +1197,7 @@ private fun StemsSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp)
             .padding(bottom = 26.dp)
     ) {
@@ -1207,7 +1207,7 @@ private fun StemsSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text("Разбивка на инструменты", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-            if (state.isStemModeActive) {
+            if (state.stemsReady && !state.isLoading) {
                 Switch(
                     checked = state.isStemModeActive,
                     onCheckedChange = onToggleStemMode,
@@ -1346,7 +1346,7 @@ private fun StemsSheetContent(
         } else {
             Button(
                 onClick = onSeparateCurrentTrack,
-                enabled = state.currentTrack != null && state.currentTrack.id != -99L && !state.isDownloadingModel,
+                enabled = state.currentTrack != null && !state.isLoading && !state.isDownloadingModel,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = TextPrimary),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -1354,7 +1354,7 @@ private fun StemsSheetContent(
                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (state.isStemModeActive) "Пересчитать (${state.selectedStemQuality.title})" else "Разбить трек (${state.selectedStemQuality.title})",
+                    text = if (state.isStemModeActive) "Загрузить стемы (${state.selectedStemQuality.title})" else "Разбить трек (${state.selectedStemQuality.title})",
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -1625,6 +1625,17 @@ private fun LyricsSheetContent(
 }
 
 @Composable
+private fun rememberArtwork(context: android.content.Context, track: LocalTrack, size: Int): ArtworkData? {
+    var artwork by remember(track.contentUri, size) {
+        mutableStateOf(AlbumArtLoader.getCached(track, size))
+    }
+    LaunchedEffect(track.contentUri, size) {
+        artwork = AlbumArtLoader.load(context, track, size)
+    }
+    return artwork
+}
+
+@Composable
 private fun TrackArtwork(
     track: LocalTrack,
     modifier: Modifier = Modifier,
@@ -1635,9 +1646,7 @@ private fun TrackArtwork(
     fallbackBrush: Brush = Brush.linearGradient(listOf(SurfaceCard, SurfaceElevated))
 ) {
     val context = LocalContext.current
-    val artworkData by produceState<ArtworkData?>(initialValue = AlbumArtLoader.getCached(track.id), key1 = track.id) {
-        value = AlbumArtLoader.load(context, track, targetPx)
-    }
+    val artworkData = rememberArtwork(context, track, targetPx)
     val bmp = artworkData?.bitmap
     if (bmp != null) {
         Image(
@@ -1712,8 +1721,16 @@ private fun formatKhzCompact(hz: Int): String {
     return if (raw.endsWith(".0")) raw.dropLast(2) else raw
 }
 
+private fun resamplerLabel(state: PlayerUiState) = when {
+    state.isStemModeActive -> "Стемы"
+    state.sourceSampleRate <= 0 -> "PCM"
+    state.sourceSampleRate == state.outputSampleRate -> "Без ресэмплинга в ядре"
+    state.hasSoxBackend -> "SoX HQ"
+    else -> "Cubic"
+}
+
 private fun buildEngineBadge(state: PlayerUiState): String {
-    val sox = if (state.hasSoxBackend) "SoX VHQ" else "Cubic"
+    val sox = resamplerLabel(state)
     val simd = if (state.hasNeonSimd) " · NEON" else ""
     return "$sox · ${state.outputDeviceName}$simd"
 }
@@ -1725,7 +1742,7 @@ private fun buildSignalPathText(state: PlayerUiState, track: LocalTrack): String
     } else {
         outKhz
     }
-    val sox = if (state.hasSoxBackend) "SoX VHQ" else "Cubic"
+    val sox = resamplerLabel(state)
     return "${track.formatTag} · $ratePart · $sox · ${state.outputDeviceName}"
 }
 
