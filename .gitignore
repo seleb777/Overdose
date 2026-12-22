@@ -1,0 +1,56 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# CMake & Ninja artifacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+*.ninja
+.ninja_deps
+.ninja_log
+
+# IDE / Editors
+.vscode/
+.idea/
+*.sln
+*.vcxproj*
+*.user
+*.suo
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.cxx/
+*.apk
+*.aab
+
+# Models, audio cache & local test tracks (keep heavy binaries out of git)
+models/*.onnx
+models/*.ort
+cache/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.opus
+
+# OS files
+.DS_Store
+Thumbs.db
