@@ -179,6 +179,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeReadAiChunkPlanar(
 ) {
     auto* session = fromHandle(handle);
     if (session == nullptr || outPlanar == nullptr || startFrame < 0 || chunkFrames <= 0) return JNI_FALSE;
+    if (chunkFrames > env->GetArrayLength(outPlanar) / 2) return JNI_FALSE;
     jfloat* ptr = env->GetFloatArrayElements(outPlanar, nullptr);
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.readAiChunkPlanar(
@@ -204,6 +205,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeAccumulateAiChunkPlanar(
     if (session == nullptr || stemsPlanar == nullptr || startFrame < 0 || chunkFrames <= 0 || overlapFrames < 0) {
         return JNI_FALSE;
     }
+    if (chunkFrames > env->GetArrayLength(stemsPlanar) / 8) return JNI_FALSE;
     jfloat* ptr = env->GetFloatArrayElements(stemsPlanar, nullptr);
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.accumulateAiChunkPlanar(

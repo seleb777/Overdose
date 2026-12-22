@@ -27,7 +27,7 @@ public:
     void setOutputSampleRate(std::uint32_t sampleRate) noexcept;
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
-    /// Starts playback in < 30 ms using ~3 MB RAM instead of decoding the entire track upfront.
+    /// Prefills a bounded stereo buffer without decoding the entire track.
     Result loadTrack(const std::filesystem::path& filePath);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
@@ -90,6 +90,7 @@ public:
     std::size_t render(float* outInterleaved, std::size_t requestedFrames) noexcept;
 
 private:
+    void queueSeekLocked(std::size_t target) noexcept;
     void stopStreamThread() noexcept;
     void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels);
     void ringClear() noexcept;
@@ -103,10 +104,10 @@ private:
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 
     static constexpr std::size_t kRingCapacityFrames = 131072; // ~2.73s @ 48 kHz (1 MB stereo float32)
-    static constexpr std::size_t kWorkWindowFrames = 16384;    // Working window for variable-speed OLA in streaming mode
+    static constexpr std::size_t kWorkWindowFrames = 32768;    // Working window for variable-speed OLA in streaming mode
 
     std::atomic<std::uint32_t> outputSampleRate_;
-    std::uint16_t outputChannels_ = 2;
+    static constexpr std::uint16_t outputChannels_ = 2;
     std::atomic<std::uint32_t> sourceSampleRate_{0};
 
     mutable std::mutex dataMutex_;
@@ -155,6 +156,7 @@ private:
     double grainPhase_ = 0.0;
     double grainAStart_ = 0.0;
     double grainBStart_ = 0.0;
+    bool ended_ = false;  // protected by dataMutex_
     bool grainsInitialized_ = false;
 
     // De-click envelope & pending smooth seek

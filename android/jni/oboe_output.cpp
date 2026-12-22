@@ -9,6 +9,8 @@ OboeAudioOutput::~OboeAudioOutput() {
 }
 
 Result OboeAudioOutput::openStreamLocked() {
+    running_.store(false);
+    activeSampleRate_.store(0);
     oboe::AudioStreamBuilder builder;
     builder.setDirection(oboe::Direction::Output)
         ->setAudioApi(oboe::AudioApi::AAudio)
@@ -42,8 +44,8 @@ Result OboeAudioOutput::openStreamLocked() {
 
     const auto negotiatedRate = static_cast<std::uint32_t>(stream_->getSampleRate());
     activeSampleRate_.store(negotiatedRate, std::memory_order_release);
-    if (engine_ != nullptr && negotiatedRate >= 8000) {
-        engine_->setOutputSampleRate(negotiatedRate);
+    if (auto* engine = engine_.load(); engine && negotiatedRate >= 8000) {
+        engine->setOutputSampleRate(negotiatedRate);
     }
     running_.store(true, std::memory_order_release);
     return Result::success();
@@ -64,7 +66,8 @@ Result OboeAudioOutput::ensureStarted(AudioEngine& engine, const AudioOutputConf
     if (stream_) {
         const auto st = stream_->getState();
         const bool modeMatches = (lastConfig_.exclusiveMode == config.exclusiveMode);
-        if (modeMatches && (st == oboe::StreamState::Started || st == oboe::StreamState::Starting)) {
+        if (modeMatches && stream_->getChannelCount() == config.channels &&
+            stream_->getSampleRate() == static_cast<int32_t>(config.sampleRate) && (st == oboe::StreamState::Started || st == oboe::StreamState::Starting)) {
             running_.store(true, std::memory_order_release);
             return Result::success();
         }
@@ -112,8 +115,10 @@ oboe::DataCallbackResult OboeAudioOutput::onAudioReady(
     std::int32_t numFrames
 ) {
     auto* outFloat = static_cast<float*>(audioData);
-    if (engine_ == nullptr || numFrames <= 0) {
-        if (audioStream != nullptr && numFrames > 0) {
+    auto* engine = engine_.load();
+    if (!engine || !audioStream || !outFloat || numFrames <= 0 ||
+        audioStream->getChannelCount() != engine->outputChannels()) {
+        if (outFloat && audioStream && numFrames > 0) {
             const std::size_t samples = static_cast<std::size_t>(numFrames) *
                                         static_cast<std::size_t>(audioStream->getChannelCount());
             std::memset(outFloat, 0, samples * sizeof(float));
@@ -121,17 +126,18 @@ oboe::DataCallbackResult OboeAudioOutput::onAudioReady(
         return oboe::DataCallbackResult::Continue;
     }
 
-    engine_->render(outFloat, static_cast<std::size_t>(numFrames));
+    engine->render(outFloat, static_cast<std::size_t>(numFrames));
     return oboe::DataCallbackResult::Continue;
 }
 
-void OboeAudioOutput::onErrorAfterClose(oboe::AudioStream* /*audioStream*/, oboe::Result error) {
+void OboeAudioOutput::onErrorAfterClose(oboe::AudioStream* audioStream, oboe::Result error) {
     if (error == oboe::Result::ErrorDisconnected && running_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(streamMutex_);
+        if (stream_.get() != audioStream || !running_.load()) return;
         stream_.reset();
-        if (engine_ != nullptr) {
-            (void)openStreamLocked();
-        }
+        running_.store(false);
+        activeSampleRate_.store(0);
+        if (engine_.load()) (void)openStreamLocked();
     }
 }
 

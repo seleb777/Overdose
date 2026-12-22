@@ -11,6 +11,10 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.FloatBuffer
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
 import kotlin.math.max
 
 /**
@@ -23,6 +27,8 @@ object AiStemEngine {
     const val MODEL_FILENAME = "htdemucs_fp16weights.onnx"
     const val MODEL_URL = "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx"
     const val N_SAMPLES = 343_980
+    // SHA-256 from the published StemSplitio FP16 weights file.
+    private const val MODEL_SHA256 = "d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a"
     private const val MIN_VALID_BYTES = 100L * 1024L * 1024L // 100 MB sanity threshold
 
     fun modelFile(context: Context): File =
@@ -46,35 +52,16 @@ object AiStemEngine {
     ): Result<File> = runCatching {
         val dest = modelFile(context)
         dest.parentFile?.mkdirs()
-        val tmp = File(dest.parentFile, "$MODEL_FILENAME.tmp")
-
-        var urlStr = MODEL_URL
-        var conn: HttpURLConnection? = null
-        // Follow Hugging Face CDN redirects manually across protocols safely
-        repeat(6) {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.4.0 (Android)")
-            }
-            val code = conn!!.responseCode
-            if (code in 301..308) {
-                val loc = conn!!.getHeaderField("Location") ?: error("Redirect without Location")
-                conn!!.disconnect()
-                urlStr = loc
-            } else {
-                if (code !in 200..299) {
-                    val c = code
-                    conn!!.disconnect()
-                    error("HTTP $c при скачивании HTDemucs")
-                }
-                return@repeat
-            }
-        }
-
-        val activeConn = conn ?: error("Не удалось подключиться к Hugging Face")
+        val tmp = File.createTempFile("htdemucs", ".tmp", dest.parentFile)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val activeConn = URL(MODEL_URL).openConnection() as HttpURLConnection
         try {
+            activeConn.instanceFollowRedirects = true
+            activeConn.connectTimeout = 15_000
+            activeConn.readTimeout = 30_000
+            activeConn.setRequestProperty("User-Agent", "OverdosePlayer/0.5 (Android)")
+            val code = activeConn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) error("HTTP $code при скачивании HTDemucs")
             val totalBytes = activeConn.contentLengthLong.takeIf { it > 0L } ?: (166L * 1024L * 1024L)
             val totalMb = totalBytes / (1024f * 1024f)
             var downloaded = 0L
@@ -87,7 +74,9 @@ object AiStemEngine {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buf)
                         if (read <= 0) break
-                        output.write(buf, 0, read)
+                        check(downloaded + read <= 200L * 1024 * 1024) { "Неожиданный размер модели" }
+                    digest.update(buf, 0, read)
+                    output.write(buf, 0, read)
                         downloaded += read
                         val now = System.currentTimeMillis()
                         if (now - lastEmitMs >= 120L) {
@@ -102,21 +91,18 @@ object AiStemEngine {
                 }
             }
 
-            if (tmp.length() < MIN_VALID_BYTES) {
-                tmp.delete()
-                error("Файл модели скачался не полностью")
+            currentCoroutineContext().ensureActive()
+            check(digest.digest().joinToString("") { "%02x".format(it) } == MODEL_SHA256) {
+                "Контрольная сумма HTDemucs не совпала"
             }
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             onProgress(dest.length() / (1024f * 1024f), dest.length() / (1024f * 1024f), 1f)
             dest
         } finally {
             activeConn.disconnect()
+            tmp.delete()
         }
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 
     suspend fun separateWithHtDemucs(
         context: Context,
@@ -145,18 +131,32 @@ object AiStemEngine {
             error("Не удалось декодировать трек для AI-разбивки")
         }
 
-        val env = OrtEnvironment.getEnvironment()
         var session: OrtSession? = null
         try {
-            onProgress(0.06f, "Загрузка нейросети HTDemucs...")
-            val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(threads.coerceIn(1, 8))
+            // Also verify pre-existing downloads before handing them to the native runtime.
+            val digest = MessageDigest.getInstance("SHA-256")
+            model.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
             }
-            session = env.createSession(model.absolutePath, opts)
+            check(digest.digest().joinToString("") { "%02x".format(it) } == MODEL_SHA256) {
+                "Файл HTDemucs повреждён. Удали модель и скачай заново."
+            }
+            val env = OrtEnvironment.getEnvironment()
+            onProgress(0.06f, "Загрузка нейросети HTDemucs...")
+            session = OrtSession.SessionOptions().use { opts ->
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                opts.setIntraOpNumThreads(threads.coerceIn(1, 8))
+                env.createSession(model.absolutePath, opts)
+            }
 
-            val inputName = session.inputNames.firstOrNull() ?: "mix"
-            val outputName = session.outputNames.firstOrNull() ?: "stems"
+            val inputName = session.inputNames.single { it == "mix" }
+            val outputName = session.outputNames.single { it == "stems" }
 
             val overlap = (N_SAMPLES * overlapRatio.coerceIn(0.05f, 0.4f)).toInt()
             val stride = max(1, N_SAMPLES - overlap)
@@ -175,21 +175,24 @@ object AiStemEngine {
                 onProgress(frac, "HTDemucs AI · чанк ${chunkIdx + 1} / $totalChunks")
 
                 val readOk = native.readAiChunkPlanar(startFrame, N_SAMPLES, inputPlanar)
-                if (!readOk) continue
+                check(readOk) { "Не удалось прочитать фрагмент HTDemucs" }
 
                 val fb = FloatBuffer.wrap(inputPlanar)
                 OnnxTensor.createTensor(env, fb, inputShape).use { inputTensor ->
                     session.run(mapOf(inputName to inputTensor)).use { results ->
                         val outTensor = results.get(outputName).orElse(results.get(0)) as OnnxTensor
+                        check(outTensor.info.shape.contentEquals(longArrayOf(1, 4, 2, N_SAMPLES.toLong())))
                         outTensor.floatBuffer.get(outputPlanar)
                     }
                 }
 
+                currentCoroutineContext().ensureActive()
                 val accOk = native.accumulateAiChunkPlanar(startFrame, N_SAMPLES, overlap, outputPlanar)
                 if (!accOk) error("Ошибка сборки AI-чанка ${chunkIdx + 1}")
             }
 
             onProgress(0.95f, "Нормализация и сохранение 4 стемов...")
+            currentCoroutineContext().ensureActive()
             if (!native.finalizeAiStems(cacheDir, trackKey)) {
                 error("Не удалось финализировать AI-стемы")
             }
@@ -198,5 +201,5 @@ object AiStemEngine {
             runCatching { session?.close() }
             native.releaseAiStaging()
         }
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 }

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(Overdose
-    VERSION 0.2.0
+    VERSION 0.5.0
     DESCRIPTION "Overdose C++20 Cross-Platform Audio Player Engine"
     LANGUAGES C CXX
 )
@@ -43,7 +43,6 @@ FetchContent_Declare(
     stb
     GIT_REPOSITORY https://github.com/nothings/stb.git
     GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7
-    GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(stb)
 
@@ -62,7 +61,11 @@ if(OVERDOSE_ENABLE_SOXR)
         GIT_TAG 0.1.3
         GIT_SHALLOW TRUE
     )
-    list(APPEND CMAKE_MODULE_PATH "${CMAKE_BINARY_DIR}/_deps/soxr-src/cmake/Modules")
+    if(FETCHCONTENT_SOURCE_DIR_SOXR)
+        list(APPEND CMAKE_MODULE_PATH "${FETCHCONTENT_SOURCE_DIR_SOXR}/cmake/Modules")
+    else()
+        list(APPEND CMAKE_MODULE_PATH "${FETCHCONTENT_BASE_DIR}/soxr-src/cmake/Modules")
+    endif()
     FetchContent_MakeAvailable(soxr)
     if(NOT MSVC AND TARGET soxr)
         if(ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")

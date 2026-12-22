@@ -1,6 +1,7 @@
 #include "overdose/audio_engine.hpp"
 #include "overdose/audio_output.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -55,7 +56,7 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "=== Overdose C++20 Audio Engine CLI (v0.2.0) ===\n";
+    std::cout << "=== Overdose C++20 Audio Engine CLI (v0.5.0-beta01) ===\n";
 
     std::filesystem::path trackPath;
     std::string preferredDevice;
@@ -71,8 +72,15 @@ int main(int argc, char** argv) {
             exclusive = true;
         } else if (arg == "--device" && (i + 1) < argc) {
             preferredDevice = argv[++i];
-        } else if (arg == "--rate" && (i + 1) < argc) {
-            targetRate = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--rate") {
+            if (++i == argc) { printUsage(); return 2; }
+            const std::string value(argv[i]);
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, targetRate);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || targetRate < 8000 || targetRate > 384000) {
+                std::cerr << "Invalid sample rate (expected 8000..384000 Hz)\n";
+                return 2;
+            }
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
             return 0;
@@ -94,7 +102,7 @@ int main(int argc, char** argv) {
 #endif
 
     overdose::AudioEngine engine(targetRate);
-    std::cout << "Resampler: " << (engine.resampler().hasSoxBackend() ? "libsoxr (VHQ)" : "Built-in Cubic")
+    std::cout << "Resampler: " << (engine.resampler().hasSoxBackend() ? "libsoxr (stream HQ / buffered VHQ)" : "Built-in Cubic")
               << " | Target rate: " << targetRate << " Hz\n";
 
     if (!trackPath.empty()) {

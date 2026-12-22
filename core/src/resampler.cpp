@@ -65,32 +65,33 @@ Result Resampler::process(const AudioBuffer& input, std::uint32_t targetSampleRa
         const soxr_quality_spec_t qSpec = soxr_quality_spec(recipe, 0);
         const soxr_runtime_spec_t rSpec = soxr_runtime_spec(1);
 
-        // Allocate small headroom so soxr_oneshot never truncates the tail frames.
+        // Bound soxr scratch memory even for long, fully decoded tracks.
         const std::size_t allocFrames = expectedOutFrames + 64;
         output.format.sampleRate = targetSampleRate;
         output.format.channels = channels;
         output.format.bitsPerSample = 32;
         output.samples.resize(allocFrames * channels);
 
-        std::size_t odone = 0;
-        const soxr_error_t err = soxr_oneshot(
-            static_cast<double>(input.format.sampleRate),
-            static_cast<double>(targetSampleRate),
-            static_cast<unsigned>(channels),
-            input.samples.data(),
-            inFrames,
-            nullptr,
-            output.samples.data(),
-            allocFrames,
-            &odone,
-            &ioSpec,
-            &qSpec,
-            &rSpec
-        );
-
-        if (err != nullptr) {
-            return Result::failure(std::string("libsoxr resampling failed: ") + err);
+        soxr_error_t err = nullptr;
+        auto* stream = soxr_create(input.format.sampleRate, targetSampleRate, channels,
+                                   &err, &ioSpec, &qSpec, &rSpec);
+        if (!stream) return Result::failure(err ? err : "Cannot initialize libsoxr");
+        std::size_t offset = 0, odone = 0;
+        while (!err && odone < allocFrames) {
+            const auto block = std::min<std::size_t>(8192, inFrames - offset);
+            std::size_t consumed = 0, produced = 0;
+            err = soxr_process(stream, block ? input.samples.data() + offset * channels : nullptr,
+                               block, &consumed, output.samples.data() + odone * channels,
+                               std::min<std::size_t>(8192, allocFrames - odone), &produced);
+            offset += consumed;
+            odone += produced;
+            if (!consumed && !produced) break;
         }
+        const std::string message = err ? err : "";
+        soxr_delete(stream);
+        if (!message.empty()) return Result::failure("libsoxr resampling failed: " + message);
+        if (offset != inFrames || odone == allocFrames)
+            return Result::failure("Incomplete libsoxr conversion");
 
         output.samples.resize(odone * channels);
         return Result::success();
