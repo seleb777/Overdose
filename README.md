@@ -1,29 +1,17 @@
 # Overdose
 
-Кроссплатформенный локальный аудиоплеер на **C++20** с модульным аудиоядром для **Windows** и **Android (NDK + Jetpack Compose)**.
+Кроссплатформенный локальный аудиоплеер на **C++20** с модульным аудиоядром для **Windows** и **Android (NDK + Google Oboe + Jetpack Compose)**.
 
-## Возможности (архитектура)
+## Возможности (v0.2.0)
 
-- **Кроссплатформенное C++20-ядро (`core/`)**: единый движок для быстрого тестирования на ПК (Windows / MOTU) и сборки под Android NDK (`arm64-v8a`, `x86_64`).
-- **4-стемный микшер в реальном времени (`StemMixer`)**: синхронное микширование дорожек `Vocals`, `Drums`, `Bass`, `Other` с индивидуальной громкостью, `Mute` / `Solo` и пресетами в один клик (**Оригинал**, **Минус**, **Акапелла**, **Бас + Барабаны**).
-- **Разделение на стемы (`StemSeparator`)**: асинхронный интерфейс с прогрессом и кэшированием под локальные ONNX-модели (**HTDemucs v4** / **MDX-Net** через ONNX Runtime C++ API).
-- **Высококачественный ресэмплинг (`Resampler`)**: встроенный интерполятор + точка подключения **`libsoxr`** (например, точный ресэмплинг в 48 кГц перед системным микшером Android).
-- **Прямой вывод звука**: задел под **AAudio (32-bit float)** и **USB Direct Bit-Perfect** на Android, а также локальный тест-раннер на Windows.
+- **Декодирование аудио (`AudioDecoder`)**: встроенная поддержка **FLAC (16/24-bit)**, **MP3**, **WAV** и **OGG Vorbis** через `miniaudio` + `stb_vorbis` с сохранением нативной частоты дискретизации исходника (UTF-16 пути Windows поддерживаются).
+- **Ресэмплер SoX (`libsoxr` 0.1.3)**: подключён по умолчанию в режиме **`SOXR_VHQ`** (высокоточный ресэмплинг, например `44.1 / 96 кГц → 48 кГц` перед системным микшером Android или под частоту ЦАП).
+- **Аудиовыход**:
+  - **Windows / Desktop**: `DesktopAudioOutput` на `miniaudio` (WASAPI Shared & **WASAPI Exclusive** — можно выбирать устройство по имени, например `--device MOTU`).
+  - **Android**: `OboeAudioOutput` на **Google Oboe 1.9.3** (AAudio `Float32`, `LowLatency`, `Exclusive` с фоллбэком в `Shared` и автоматическим переподключением при смене наушников / Bluetooth / USB ЦАП).
+- **4-стемный микшер в реальном времени (`StemMixer`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other`, `Mute` / `Solo` и пресеты (**Оригинал**, **Минус**, **Акапелла**, **Бас + Барабаны**) + кэш стемов и интерфейс `StemSeparator` под ONNX Runtime (**HTDemucs v4** / **MDX-Net**).
 
-## Структура репозитория
-
-```text
-Overdose/
-├── CMakeLists.txt          # Корневая сборка CMake
-├── core/                   # Кроссплатформенное C++20-ядро (liboverdose_core)
-│   ├── include/overdose/   # Публичные заголовки движка
-│   └── src/                # Реализация декодера, микшера, ресэмплера и движка
-├── cli/                    # Консольная утилита для быстрых тестов на Windows
-├── tests/                  # Модульные тесты ядра (CTest)
-└── android/                # Android-клиент (JNI-мост + будущий UI на Jetpack Compose)
-```
-
-## Сборка на Windows (CMake + Ninja + MinGW/GCC)
+## Сборка и запуск на Windows (CMake + Ninja + MinGW/GCC)
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -31,8 +19,12 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Опциональные флаги CMake:
-- `-DOVERDOSE_ENABLE_SOXR=ON` — включить бэкенд `libsoxr`
-- `-DOVERDOSE_ENABLE_ONNXRUNTIME=ON` — включить ONNX Runtime для локального разделения на стемы
-- `-DOVERDOSE_BUILD_CLI=ON` — собрать консольный тест-раннер
-- `-DOVERDOSE_BUILD_TESTS=ON` — собрать unit-тесты
+Запуск CLI-плеера на Windows:
+
+```powershell
+# Показать все аудиовыходы (включая MOTU)
+.\build\cli\overdose_cli.exe --devices
+
+# Проиграть FLAC / MP3 / WAV / OGG через MOTU в WASAPI Exclusive
+.\build\cli\overdose_cli.exe "C:\Music\track.flac" --device MOTU --rate 48000 --exclusive
+```

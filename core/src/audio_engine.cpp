@@ -8,7 +8,12 @@ namespace overdose {
 
 AudioEngine::AudioEngine(std::uint32_t outputSampleRate)
     : outputSampleRate_(outputSampleRate),
-      resampler_(ResamplerQuality::HighCubic) {}
+#ifdef OVERDOSE_WITH_SOXR
+      resampler_(ResamplerQuality::SoxVeryHigh)
+#else
+      resampler_(ResamplerQuality::HighCubic)
+#endif
+{}
 
 Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
     AudioBuffer decoded;
@@ -24,6 +29,7 @@ Result AudioEngine::loadBuffer(AudioBuffer buffer) {
         return Result::failure("Cannot load empty AudioBuffer into engine");
     }
 
+    const std::uint32_t nativeRate = buffer.format.sampleRate;
     AudioBuffer resampled;
     Result res = resampler_.process(buffer, outputSampleRate_, resampled);
     if (!res.ok) {
@@ -31,6 +37,7 @@ Result AudioEngine::loadBuffer(AudioBuffer buffer) {
     }
 
     std::lock_guard<std::mutex> lock(dataMutex_);
+    sourceSampleRate_.store(nativeRate, std::memory_order_release);
     outputChannels_ = resampled.format.channels;
     trackBuffer_ = std::move(resampled);
     stemPack_ = {};
@@ -47,10 +54,12 @@ Result AudioEngine::loadStemPack(StemPack pack) {
 
     StemPack resampledPack;
     resampledPack.ready = true;
+    std::uint32_t nativeRate = pack.format.sampleRate;
     for (std::size_t i = 0; i < kStemCount; ++i) {
         if (pack.stems[i].empty()) {
             continue;
         }
+        nativeRate = pack.stems[i].format.sampleRate;
         Result res = resampler_.process(pack.stems[i], outputSampleRate_, resampledPack.stems[i]);
         if (!res.ok) {
             return res;
@@ -59,6 +68,7 @@ Result AudioEngine::loadStemPack(StemPack pack) {
     }
 
     std::lock_guard<std::mutex> lock(dataMutex_);
+    sourceSampleRate_.store(nativeRate, std::memory_order_release);
     outputChannels_ = resampledPack.format.channels;
     stemPack_ = std::move(resampledPack);
     stemModeActive_.store(true, std::memory_order_release);

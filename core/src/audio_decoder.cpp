@@ -1,5 +1,7 @@
 #include "overdose/audio_decoder.hpp"
 
+#include "miniaudio.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -38,13 +40,6 @@ void writeU32LE(std::ofstream& out, std::uint32_t v) {
         static_cast<std::uint8_t>((v >> 24) & 0xFFu)
     };
     out.write(reinterpret_cast<const char*>(b), 4);
-}
-
-std::string toLowerExtension(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext;
 }
 
 } // namespace
@@ -92,7 +87,6 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
             sampleRate = readU32LE(fmt.data() + 4);
             bitsPerSample = readU16LE(fmt.data() + 14);
 
-            // Handle WAVE_FORMAT_EXTENSIBLE (0xFFFE)
             if (audioFormat == 0xFFFEu && chunkSize >= 40) {
                 audioFormat = readU16LE(fmt.data() + 24);
             }
@@ -107,7 +101,6 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
             file.seekg(static_cast<std::streamoff>(chunkSize), std::ios::cur);
         }
 
-        // RIFF chunks are word-aligned (pad byte if chunkSize is odd)
         if ((chunkSize & 1u) != 0u) {
             file.seekg(1, std::ios::cur);
         }
@@ -216,12 +209,67 @@ Result AudioDecoder::writeWavFile(const std::filesystem::path& path, const Audio
 }
 
 Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& outBuffer) {
-    const std::string ext = toLowerExtension(path);
-    if (ext == ".wav" || ext == ".wave") {
-        return decodeWavFile(path, outBuffer);
+    // Keep sampleRate = 0 and channels = 0 so miniaudio preserves native source format
+    // and leaves high-precision resampling strictly to Overdose's libsoxr pipeline.
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder decoder{};
+
+#ifdef _WIN32
+    const ma_result initRes = ma_decoder_init_file_w(path.c_str(), &config, &decoder);
+#else
+    const ma_result initRes = ma_decoder_init_file(path.c_str(), &config, &decoder);
+#endif
+    if (initRes != MA_SUCCESS) {
+        return Result::failure("Failed to decode audio file '" + path.string() +
+                               "' (supported: FLAC, MP3, WAV, OGG Vorbis; ma_result=" +
+                               std::to_string(static_cast<int>(initRes)) + ")");
     }
-    return Result::failure("Decoder for extension '" + ext +
-                           "' is not yet linked (next step: dr_flac / dr_mp3 / stb_vorbis)");
+
+    const std::uint32_t channels = decoder.outputChannels;
+    const std::uint32_t sampleRate = decoder.outputSampleRate;
+
+    if (channels == 0 || sampleRate == 0) {
+        ma_decoder_uninit(&decoder);
+        return Result::failure("Decoded audio file has invalid format (0 channels or 0 Hz)");
+    }
+
+    outBuffer.format.sampleRate = sampleRate;
+    outBuffer.format.channels = static_cast<std::uint16_t>(channels);
+    outBuffer.format.bitsPerSample = 32;
+    outBuffer.samples.clear();
+
+    ma_uint64 totalLengthHint = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&decoder, &totalLengthHint) == MA_SUCCESS && totalLengthHint > 0) {
+        outBuffer.samples.reserve(static_cast<std::size_t>(totalLengthHint) * channels);
+    }
+
+    constexpr ma_uint64 kChunkFrames = 8192;
+    std::vector<float> chunk(static_cast<std::size_t>(kChunkFrames) * channels);
+
+    while (true) {
+        ma_uint64 framesRead = 0;
+        const ma_result readRes = ma_decoder_read_pcm_frames(&decoder, chunk.data(), kChunkFrames, &framesRead);
+        if (framesRead > 0) {
+            const std::size_t sampleCount = static_cast<std::size_t>(framesRead) * channels;
+            outBuffer.samples.insert(outBuffer.samples.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(sampleCount));
+        }
+        if (readRes == MA_AT_END || framesRead == 0) {
+            break;
+        }
+        if (readRes != MA_SUCCESS) {
+            ma_decoder_uninit(&decoder);
+            return Result::failure("Error while decoding PCM frames (ma_result=" +
+                                   std::to_string(static_cast<int>(readRes)) + ")");
+        }
+    }
+
+    ma_decoder_uninit(&decoder);
+
+    if (outBuffer.empty()) {
+        return Result::failure("Decoded audio file contains 0 PCM frames: " + path.string());
+    }
+
+    return Result::success();
 }
 
 } // namespace overdose

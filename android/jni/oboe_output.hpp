@@ -1,0 +1,47 @@
+#pragma once
+
+#include "overdose/audio_engine.hpp"
+#include "overdose/audio_output.hpp"
+
+#include <oboe/Oboe.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+namespace overdose {
+
+/// Android real-time audio output powered by Google Oboe (AAudio float32, LowLatency / Exclusive).
+class OboeAudioOutput final : public IAudioOutput,
+                              public oboe::AudioStreamDataCallback,
+                              public oboe::AudioStreamErrorCallback {
+public:
+    OboeAudioOutput() = default;
+    ~OboeAudioOutput() override;
+
+    Result start(AudioEngine& engine, const AudioOutputConfig& config) override;
+    void stop() noexcept override;
+    [[nodiscard]] bool isRunning() const noexcept override;
+    [[nodiscard]] std::uint32_t activeSampleRate() const noexcept override;
+    [[nodiscard]] std::string activeDeviceName() const override;
+
+    oboe::DataCallbackResult onAudioReady(
+        oboe::AudioStream* audioStream,
+        void* audioData,
+        std::int32_t numFrames
+    ) override;
+
+    void onErrorAfterClose(oboe::AudioStream* audioStream, oboe::Result error) override;
+
+private:
+    Result openStreamLocked();
+
+    mutable std::mutex streamMutex_;
+    std::shared_ptr<oboe::AudioStream> stream_;
+    AudioEngine* engine_ = nullptr;
+    AudioOutputConfig lastConfig_{};
+    std::atomic<bool> running_{false};
+    std::atomic<std::uint32_t> activeSampleRate_{0};
+};
+
+} // namespace overdose

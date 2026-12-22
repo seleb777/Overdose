@@ -30,10 +30,14 @@ public:
     [[nodiscard]] bool isStemModeActive() const noexcept { return stemModeActive_.load(std::memory_order_acquire); }
     void setStemModeActive(bool enabled) noexcept;
 
+    [[nodiscard]] std::uint32_t sourceSampleRate() const noexcept { return sourceSampleRate_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint32_t outputSampleRate() const noexcept { return outputSampleRate_; }
     [[nodiscard]] std::uint16_t outputChannels() const noexcept { return outputChannels_; }
     [[nodiscard]] std::size_t cursorFrame() const noexcept { return cursorFrame_.load(std::memory_order_acquire); }
     [[nodiscard]] std::size_t totalFrames() const noexcept;
+
+    [[nodiscard]] Resampler& resampler() noexcept { return resampler_; }
+    [[nodiscard]] const Resampler& resampler() const noexcept { return resampler_; }
 
     [[nodiscard]] StemMixer& stemMixer() noexcept { return stemMixer_; }
     [[nodiscard]] const StemMixer& stemMixer() const noexcept { return stemMixer_; }
@@ -44,6 +48,7 @@ public:
 private:
     std::uint32_t outputSampleRate_;
     std::uint16_t outputChannels_ = 2;
+    std::atomic<std::uint32_t> sourceSampleRate_{0};
 
     mutable std::mutex dataMutex_;
     AudioBuffer trackBuffer_;
