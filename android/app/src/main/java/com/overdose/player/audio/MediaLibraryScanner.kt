@@ -114,7 +114,13 @@ object MediaLibraryScanner {
 
         val ext = track.formatTag.lowercase(Locale.US).ifBlank { "wav" }
         val cacheDir = File(context.cacheDir, "playback_stage").apply { mkdirs() }
-        val outFile = File(cacheDir, "active_track.$ext")
+        // Keep only recent staged files without colliding with currently decoding track
+        cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
+        val safeId = track.id.toString().replace('-', 'n')
+        val outFile = File(cacheDir, "track_${safeId}.$ext")
+        if (outFile.exists() && outFile.length() > 0L) {
+            return outFile.absolutePath
+        }
 
         return runCatching {
             context.contentResolver.openInputStream(track.contentUri)?.use { input ->

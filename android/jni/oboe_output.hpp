@@ -20,6 +20,8 @@ public:
     ~OboeAudioOutput() override;
 
     Result start(AudioEngine& engine, const AudioOutputConfig& config) override;
+    /// Ensures the Oboe stream is open AND actively started; reopens cleanly if ColorOS suspended/disconnected it.
+    Result ensureStarted(AudioEngine& engine, const AudioOutputConfig& config);
     void stop() noexcept override;
     [[nodiscard]] bool isRunning() const noexcept override;
     [[nodiscard]] std::uint32_t activeSampleRate() const noexcept override;

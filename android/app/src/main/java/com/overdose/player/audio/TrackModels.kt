@@ -29,6 +29,24 @@ enum class StemPresetUi(val id: Int, val label: String) {
     RHYTHM(3, "Бас + Барабаны")
 }
 
+enum class StemQualityUi(val tierId: Int, val title: String, val subtitle: String) {
+    ECO(0, "Эко", "Слабые устройства · мгновенный DSP"),
+    BALANCED(1, "Баланс", "Средние · STFT 1024-pt"),
+    STUDIO(2, "Студия HQ", "Мощные (OnePlus 15) · STFT 2048-pt")
+}
+
+data class LyricLine(
+    val timeMs: Long, // -1 for plain unsynced lyrics
+    val text: String
+)
+
+data class LyricsState(
+    val isLoading: Boolean = false,
+    val sourceLabel: String = "",
+    val lines: List<LyricLine> = emptyList(),
+    val error: String? = null
+)
+
 data class PlayerUiState(
     val tracks: List<LocalTrack> = emptyList(),
     val searchQuery: String = "",
@@ -42,10 +60,16 @@ data class PlayerUiState(
     val outputSampleRate: Int = 48000,
     val hasSoxBackend: Boolean = false,
     val outputDeviceName: String = "Oboe AAudio",
-    val exclusiveMode: Boolean = true,
+    val exclusiveMode: Boolean = false,
+    val playbackSpeed: Float = 1.0f,
+    val preservePitch: Boolean = true,
     val isStemModeActive: Boolean = false,
+    val isSeparatingStems: Boolean = false,
+    val separationProgress: Float = 0f,
+    val selectedStemQuality: StemQualityUi = StemQualityUi.STUDIO,
     val activePreset: StemPresetUi = StemPresetUi.ORIGINAL,
     val stems: List<StemChannelState> = defaultStems(),
+    val lyrics: LyricsState = LyricsState(),
     val statusMessage: String? = null,
     val permissionGranted: Boolean = false
 )

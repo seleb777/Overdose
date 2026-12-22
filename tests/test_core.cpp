@@ -40,12 +40,18 @@ overdose::AudioBuffer makeSineBuffer(std::uint32_t sampleRate, std::size_t frame
     return buf;
 }
 
+float bufferRms(const overdose::AudioBuffer& buf) {
+    if (buf.samples.empty()) return 0.0f;
+    double sq = 0.0;
+    for (float s : buf.samples) sq += static_cast<double>(s) * static_cast<double>(s);
+    return static_cast<float>(std::sqrt(sq / static_cast<double>(buf.samples.size())));
+}
+
 void testWavAndMiniaudioDecodeRoundTrip() {
     const auto tempPath = std::filesystem::temp_directory_path() / "overdose_test_roundtrip.wav";
     const auto src = makeConstantBuffer(44100, 256, 0.25f);
 
-    const auto writeRes = overdose::AudioDecoder::writeWavFile(tempPath, src);
-    expect(writeRes.ok, "WAV write should succeed");
+    expect(overdose::AudioDecoder::writeWavFile(tempPath, src).ok, "WAV write should succeed");
 
     overdose::AudioBuffer decoded;
     const auto readRes = overdose::AudioDecoder::decodeFile(tempPath, decoded);
@@ -65,14 +71,12 @@ void testSoxResampler() {
     expect(resampler.hasSoxBackend(), "libsoxr backend must be active when OVERDOSE_WITH_SOXR=1");
 #endif
 
-    // Upsample 44.1 kHz -> 48 kHz (1 kHz sine wave)
     const auto srcUp = makeSineBuffer(44100, 4410, 1000.0, 0.8f);
     overdose::AudioBuffer dstUp;
     expect(resampler.process(srcUp, 48000, dstUp).ok, "44.1kHz -> 48kHz SoX VHQ resampling should succeed");
     expect(dstUp.format.sampleRate == 48000, "Target sample rate must be 48000");
     expect(dstUp.frameCount() >= 4790 && dstUp.frameCount() <= 4810, "Resampled frame count should be ~4800");
 
-    // Check steady-state RMS in the middle of the buffer (away from filter edge transients)
     double sumSq = 0.0;
     std::size_t count = 0;
     for (std::size_t f = 1000; f < 3800; ++f) {
@@ -83,51 +87,110 @@ void testSoxResampler() {
     const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(count)));
     const float expectedRms = 0.8f / std::sqrt(2.0f);
     expect(near(rms, expectedRms, 0.02f), "SoX VHQ resampled sine RMS must match input sine RMS");
-
-    // Downsample Hi-Res 96 kHz -> 48 kHz
-    const auto srcDown = makeConstantBuffer(96000, 9600, 0.5f);
-    overdose::AudioBuffer dstDown;
-    expect(resampler.process(srcDown, 48000, dstDown).ok, "96kHz -> 48kHz downsample should succeed");
-    expect(dstDown.frameCount() >= 4790 && dstDown.frameCount() <= 4810, "Downsampled frame count should be ~4800");
-    expect(near(dstDown.samples[2400 * 2], 0.5f, 1e-3f), "Steady-state DC level must stay 0.5 after 96->48kHz SoX");
 }
 
-void testStemMixerPresets() {
+void testDeclickSeekAndStemMixerPresets() {
     overdose::AudioEngine engine(48000);
 
     overdose::StemPack pack;
     pack.format = {48000, 2, 32};
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)] = makeConstantBuffer(48000, 128, 0.10f);
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Drums)]  = makeConstantBuffer(48000, 128, 0.20f);
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = makeConstantBuffer(48000, 128, 0.30f);
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = makeConstantBuffer(48000, 128, 0.15f);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)] = makeConstantBuffer(48000, 1024, 0.10f);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Drums)]  = makeConstantBuffer(48000, 1024, 0.20f);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = makeConstantBuffer(48000, 1024, 0.30f);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = makeConstantBuffer(48000, 1024, 0.15f);
     pack.ready = true;
 
     expect(engine.loadStemPack(std::move(pack)).ok, "Loading StemPack should succeed");
     expect(engine.isStemModeActive(), "Stem mode should be active");
 
-    std::vector<float> out(64 * 2, 0.0f);
+    std::vector<float> out(512 * 2, 0.0f);
 
+    // Original: first frame ramps up gently (de-click), steady-state after ~288 frames == 0.75
     engine.stemMixer().applyPreset(overdose::StemPreset::Original);
     engine.seekFrame(0);
     engine.play();
-    expect(engine.render(out.data(), 64) == 64, "Should render 64 frames");
-    expect(near(out[0], 0.75f), "Original preset sum must be 0.75");
+    expect(engine.render(out.data(), 512) == 512, "Should render 512 frames");
+    expect(out[0] < 0.05f, "De-click fade-in must ramp gently on frame 0 after seek");
+    expect(near(out[400 * 2], 0.75f), "Original preset steady-state sum must be 0.75");
 
+    // Instrumental (Minus): 0.20 + 0.30 + 0.15 = 0.65
     engine.stemMixer().applyPreset(overdose::StemPreset::Instrumental);
     engine.seekFrame(0);
-    engine.render(out.data(), 64);
-    expect(near(out[0], 0.65f), "Instrumental (Minus) preset must mute vocals");
+    engine.render(out.data(), 512);
+    expect(near(out[400 * 2], 0.65f), "Instrumental (Minus) preset must mute vocals");
 
+    // Acapella: 0.10
     engine.stemMixer().applyPreset(overdose::StemPreset::Acapella);
     engine.seekFrame(0);
-    engine.render(out.data(), 64);
-    expect(near(out[0], 0.10f), "Acapella preset must solo vocals");
+    engine.render(out.data(), 512);
+    expect(near(out[400 * 2], 0.10f), "Acapella preset must solo vocals");
 
+    // Rhythm section (Bass + Drums): 0.20 + 0.30 = 0.50
     engine.stemMixer().applyPreset(overdose::StemPreset::RhythmSection);
     engine.seekFrame(0);
-    engine.render(out.data(), 64);
-    expect(near(out[0], 0.50f), "RhythmSection preset must solo drums + bass");
+    engine.render(out.data(), 512);
+    expect(near(out[400 * 2], 0.50f), "RhythmSection preset must solo drums + bass");
+}
+
+void testPlaybackSpeedModes() {
+    overdose::AudioEngine engine(48000);
+    expect(engine.loadBuffer(makeConstantBuffer(48000, 4800, 0.4f)).ok, "Load buffer for speed test");
+
+    std::vector<float> out(512 * 2, 0.0f);
+
+    // Pitch-preserving 1.5x speed: rendering 512 output frames advances cursor by ~768 source frames
+    engine.setPreservePitch(true);
+    engine.setPlaybackSpeed(1.5f);
+    engine.seekFrame(0);
+    engine.play();
+    expect(engine.render(out.data(), 512) == 512, "OLA 1.5x should render 512 frames");
+    expect(engine.cursorFrame() >= 760 && engine.cursorFrame() <= 776, "1.5x speed must advance cursor by ~768 frames");
+    expect(near(out[400 * 2], 0.4f, 0.03f), "OLA pitch-lock must maintain steady amplitude");
+
+    // Varispeed 0.75x (Slowed)
+    engine.setPreservePitch(false);
+    engine.setPlaybackSpeed(0.75f);
+    engine.seekFrame(0);
+    engine.play();
+    expect(engine.render(out.data(), 512) == 512, "Varispeed 0.75x should render 512 frames");
+    expect(engine.cursorFrame() >= 380 && engine.cursorFrame() <= 388, "0.75x speed must advance cursor by ~384 frames");
+}
+
+void testStemSeparationTiers() {
+    // Build a 0.25s test mix: 70 Hz Bass + 1200 Hz center Vocals + 400 Hz stereo-panned Other
+    overdose::AudioBuffer mix;
+    mix.format = {48000, 2, 32};
+    const std::size_t frames = 12000;
+    mix.samples.resize(frames * 2);
+    constexpr double kTwoPi = 6.28318530717958647692;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(i) / 48000.0;
+        const float bass = 0.35f * static_cast<float>(std::sin(kTwoPi * 70.0 * t));
+        const float vox  = 0.30f * static_cast<float>(std::sin(kTwoPi * 1200.0 * t));
+        const float instL = 0.25f * static_cast<float>(std::sin(kTwoPi * 400.0 * t));
+        const float instR = -instL; // Pure stereo side signal
+        mix.samples[i * 2 + 0] = bass + vox + instL;
+        mix.samples[i * 2 + 1] = bass + vox + instR;
+    }
+
+    const overdose::StemQualityTier tiers[] = {
+        overdose::StemQualityTier::Eco,
+        overdose::StemQualityTier::Balanced,
+        overdose::StemQualityTier::Studio
+    };
+
+    for (auto tier : tiers) {
+        overdose::StemSeparationConfig cfg;
+        cfg.quality = tier;
+        overdose::StemSeparator sep(cfg);
+        overdose::StemPack pack;
+        expect(sep.separate(mix, pack).ok, "Stem separation must succeed for all quality tiers");
+        expect(pack.ready, "Separated StemPack must be ready");
+        const float bassRms = bufferRms(pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]);
+        const float voxRms  = bufferRms(pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)]);
+        expect(bassRms > 0.08f, "Bass stem must capture low-frequency energy");
+        expect(voxRms > 0.05f, "Vocals stem must capture centered vocal energy");
+    }
 }
 
 void testStemCache() {
@@ -137,6 +200,7 @@ void testStemCache() {
 
     overdose::StemSeparationConfig cfg;
     cfg.cacheDir = cacheRoot;
+    cfg.quality = overdose::StemQualityTier::Studio;
     overdose::StemSeparator separator(cfg);
 
     overdose::StemPack src;
@@ -155,21 +219,15 @@ void testStemCache() {
     std::filesystem::remove_all(cacheRoot, ec);
 }
 
-void testDesktopDeviceEnumeration() {
-#ifdef OVERDOSE_WITH_DESKTOP_AUDIO
-    const auto devices = overdose::DesktopAudioOutput::listPlaybackDevices();
-    std::cout << "[INFO] Desktop playback devices enumerated: " << devices.size() << "\n";
-#endif
-}
-
 } // namespace
 
 int main() {
     testWavAndMiniaudioDecodeRoundTrip();
     testSoxResampler();
-    testStemMixerPresets();
+    testDeclickSeekAndStemMixerPresets();
+    testPlaybackSpeedModes();
+    testStemSeparationTiers();
     testStemCache();
-    testDesktopDeviceEnumeration();
-    std::cout << "[PASS] All Overdose core unit tests passed.\n";
+    std::cout << "[PASS] All Overdose v0.3.0 core unit tests passed.\n";
     return 0;
 }

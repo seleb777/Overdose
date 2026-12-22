@@ -2,6 +2,7 @@
 #include "overdose/audio_engine.hpp"
 
 #include <jni.h>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -12,12 +13,21 @@ namespace {
 struct OverdoseAndroidSession {
     overdose::AudioEngine engine;
     overdose::OboeAudioOutput output;
+    std::atomic<float> separationProgress{0.0f};
 
     explicit OverdoseAndroidSession(std::uint32_t sampleRate) : engine(sampleRate) {}
 };
 
 OverdoseAndroidSession* fromHandle(jlong handle) noexcept {
     return reinterpret_cast<OverdoseAndroidSession*>(handle);
+}
+
+std::string jstringToStd(JNIEnv* env, jstring js) {
+    if (js == nullptr) return {};
+    const char* raw = env->GetStringUTFChars(js, nullptr);
+    std::string out(raw ? raw : "");
+    if (raw != nullptr) env->ReleaseStringUTFChars(js, raw);
+    return out;
 }
 
 overdose::AudioBuffer buildDemoStem(std::uint32_t sampleRate, double seconds, double baseFreq, float amp, bool pulse) {
@@ -63,14 +73,23 @@ Java_com_overdose_player_audio_OverdoseNative_nativeDestroy(JNIEnv*, jobject, jl
 JNIEXPORT jboolean JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeStartOutput(JNIEnv*, jobject, jlong handle, jboolean exclusive) {
     auto* session = fromHandle(handle);
-    if (session == nullptr) {
-        return JNI_FALSE;
-    }
+    if (session == nullptr) return JNI_FALSE;
     overdose::AudioOutputConfig cfg;
     cfg.sampleRate = session->engine.outputSampleRate();
     cfg.channels = session->engine.outputChannels();
     cfg.exclusiveMode = (exclusive == JNI_TRUE);
     return session->output.start(session->engine, cfg).ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeEnsureOutputStarted(JNIEnv*, jobject, jlong handle, jboolean exclusive) {
+    auto* session = fromHandle(handle);
+    if (session == nullptr) return JNI_FALSE;
+    overdose::AudioOutputConfig cfg;
+    cfg.sampleRate = session->engine.outputSampleRate();
+    cfg.channels = session->engine.outputChannels();
+    cfg.exclusiveMode = (exclusive == JNI_TRUE);
+    return session->output.ensureStarted(session->engine, cfg).ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -83,63 +102,97 @@ Java_com_overdose_player_audio_OverdoseNative_nativeStopOutput(JNIEnv*, jobject,
 JNIEXPORT jboolean JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobject, jlong handle, jstring path) {
     auto* session = fromHandle(handle);
-    if (session == nullptr || path == nullptr) {
-        return JNI_FALSE;
+    if (session == nullptr || path == nullptr) return JNI_FALSE;
+    return session->engine.loadTrack(jstringToStd(env, path)).ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSeparateLoadedTrack(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jint qualityTier,
+    jstring cacheDir,
+    jstring trackKey
+) {
+    auto* session = fromHandle(handle);
+    if (session == nullptr) return JNI_FALSE;
+
+    overdose::StemQualityTier tier = overdose::StemQualityTier::Balanced;
+    if (qualityTier == 0) tier = overdose::StemQualityTier::Eco;
+    else if (qualityTier == 2) tier = overdose::StemQualityTier::Studio;
+
+    session->separationProgress.store(0.01f, std::memory_order_release);
+    const auto res = session->engine.separateLoadedTrack(
+        tier,
+        jstringToStd(env, cacheDir),
+        jstringToStd(env, trackKey),
+        [session](float progress, const std::string&) {
+            session->separationProgress.store(progress, std::memory_order_release);
+        }
+    );
+    if (res.ok) {
+        session->separationProgress.store(1.0f, std::memory_order_release);
     }
-    const char* rawPath = env->GetStringUTFChars(path, nullptr);
-    const std::string filePath(rawPath ? rawPath : "");
-    if (rawPath != nullptr) {
-        env->ReleaseStringUTFChars(path, rawPath);
-    }
-    return session->engine.loadTrack(filePath).ok ? JNI_TRUE : JNI_FALSE;
+    return res.ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetSeparationProgress(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session ? session->separationProgress.load(std::memory_order_acquire) : 0.0f;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeLoadDemoStems(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);
-    if (session == nullptr) {
-        return JNI_FALSE;
-    }
+    if (session == nullptr) return JNI_FALSE;
     overdose::StemPack pack;
     const std::uint32_t sr = session->engine.outputSampleRate();
     pack.format = {sr, 2, 32};
-    // 8-second harmonic test stems so user can test live Mute/Solo/Minus/Acapella on device
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)] = buildDemoStem(sr, 8.0, 523.25, 0.22f, false); // C5
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Drums)]  = buildDemoStem(sr, 8.0, 110.00, 0.30f, true);  // Kick pulse
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = buildDemoStem(sr, 8.0, 65.41,  0.28f, false); // C2 bass
-    pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = buildDemoStem(sr, 8.0, 329.63, 0.18f, false); // E4 pad
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)] = buildDemoStem(sr, 8.0, 523.25, 0.22f, false);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Drums)]  = buildDemoStem(sr, 8.0, 110.00, 0.30f, true);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = buildDemoStem(sr, 8.0, 65.41,  0.28f, false);
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = buildDemoStem(sr, 8.0, 329.63, 0.18f, false);
     pack.ready = true;
     return session->engine.loadStemPack(std::move(pack)).ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativePlay(JNIEnv*, jobject, jlong handle) {
-    if (auto* session = fromHandle(handle)) {
-        session->engine.play();
-    }
+    if (auto* session = fromHandle(handle)) session->engine.play();
 }
 
 JNIEXPORT void JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativePause(JNIEnv*, jobject, jlong handle) {
-    if (auto* session = fromHandle(handle)) {
-        session->engine.pause();
-    }
+    if (auto* session = fromHandle(handle)) session->engine.pause();
 }
 
 JNIEXPORT void JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeStop(JNIEnv*, jobject, jlong handle) {
-    if (auto* session = fromHandle(handle)) {
-        session->engine.stop();
-    }
+    if (auto* session = fromHandle(handle)) session->engine.stop();
 }
 
 JNIEXPORT void JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeSeekFrame(JNIEnv*, jobject, jlong handle, jlong frame) {
     if (auto* session = fromHandle(handle)) {
-        if (frame >= 0) {
-            session->engine.seekFrame(static_cast<std::size_t>(frame));
-        }
+        if (frame >= 0) session->engine.seekFrame(static_cast<std::size_t>(frame));
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSetPlaybackSpeed(JNIEnv*, jobject, jlong handle, jfloat speed) {
+    if (auto* session = fromHandle(handle)) session->engine.setPlaybackSpeed(speed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSetPreservePitch(JNIEnv*, jobject, jlong handle, jboolean preserve) {
+    if (auto* session = fromHandle(handle)) session->engine.setPreservePitch(preserve == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSetStemModeActive(JNIEnv*, jobject, jlong handle, jboolean enabled) {
+    if (auto* session = fromHandle(handle)) session->engine.setStemModeActive(enabled == JNI_TRUE);
 }
 
 JNIEXPORT jlong JNICALL
@@ -163,9 +216,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeGetSourceSampleRate(JNIEnv*,
 JNIEXPORT jint JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputSampleRate(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);
-    if (session == nullptr) {
-        return 0;
-    }
+    if (session == nullptr) return 0;
     const auto active = session->output.activeSampleRate();
     return static_cast<jint>(active > 0 ? active : session->engine.outputSampleRate());
 }
@@ -191,7 +242,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeHasSoxBackend(JNIEnv*, jobje
 JNIEXPORT jstring JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputDeviceName(JNIEnv* env, jobject, jlong handle) {
     auto* session = fromHandle(handle);
-    const std::string name = session ? session->output.activeDeviceName() : "Oboe (inactive)";
+    const std::string name = session ? session->output.activeDeviceName() : "Oboe (standby)";
     return env->NewStringUTF(name.c_str());
 }
 

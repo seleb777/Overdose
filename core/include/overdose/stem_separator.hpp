@@ -9,9 +9,9 @@
 namespace overdose {
 
 struct StemSeparationConfig {
-    std::filesystem::path modelPath; // e.g., models/htdemucs_4stems.onnx or models/mdx_vocals.onnx
+    std::filesystem::path modelPath; // Optional ONNX model (e.g., models/htdemucs_4stems.onnx)
     std::filesystem::path cacheDir;  // Optional directory to cache separated WAV stems
-    bool twoStemFastMode = false;    // true => Vocals + Instrumental (Other); false => 4 stems
+    StemQualityTier quality = StemQualityTier::Balanced;
     int intraOpThreads = 4;
 };
 
@@ -38,14 +38,16 @@ public:
     explicit StemSeparator(StemSeparationConfig config = {});
 
     [[nodiscard]] bool isOnnxBackendCompiled() const noexcept;
+    [[nodiscard]] const StemSeparationConfig& config() const noexcept { return config_; }
 
-    /// Checks if pre-separated stems already exist in cacheDir for the given track key.
+    /// Checks if pre-separated stems already exist in cacheDir for the given track key + quality tier.
     Result loadFromCache(const std::string& trackKey, StemPack& outPack) const;
 
     /// Saves separated stems to cacheDir so re-opening the track switches stems instantaneously.
     Result saveToCache(const std::string& trackKey, const StemPack& pack) const;
 
-    /// Separates input audio into stems via ONNX Runtime (when OVERDOSE_WITH_ONNXRUNTIME=1 & model present).
+    /// Separates input audio into 4 phase-coherent stems (Vocals, Drums, Bass, Other)
+    /// using the selected StemQualityTier (Eco DSP / Balanced STFT / Studio HQ STFT or ONNX).
     Result separate(const AudioBuffer& input, StemPack& outPack, const ProgressCallback& onProgress = nullptr) const;
 
 private:

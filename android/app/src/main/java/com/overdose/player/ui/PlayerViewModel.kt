@@ -1,16 +1,24 @@
 package com.overdose.player.ui
 
 import android.app.Application
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.overdose.player.audio.LocalTrack
+import com.overdose.player.audio.LyricsRepository
+import com.overdose.player.audio.LyricsState
 import com.overdose.player.audio.MediaLibraryScanner
 import com.overdose.player.audio.OverdoseNative
 import com.overdose.player.audio.PlayerUiState
 import com.overdose.player.audio.StemPresetUi
+import com.overdose.player.audio.StemQualityUi
 import com.overdose.player.audio.defaultStems
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,24 +26,48 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
     private val native = OverdoseNative(sampleRate = 48000)
+    private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+
+    private var trackLoadJob: Job? = null
+    private var stemSeparationJob: Job? = null
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     init {
-        val started = native.startOutput(exclusive = true)
+        val started = native.ensureOutputStarted(exclusive = false)
         _uiState.update {
             it.copy(
                 hasSoxBackend = native.hasSoxBackend(),
                 outputSampleRate = native.outputSampleRate(),
                 outputDeviceName = native.outputDeviceName(),
-                statusMessage = if (started) null else "Не удалось запустить Oboe AAudio"
+                statusMessage = if (started) null else "Oboe готов к запуску при воспроизведении"
             )
         }
         startProgressLoop()
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    native.pause()
+                    _uiState.update { it.copy(isPlaying = false) }
+                }
+            }
+            .build()
+        focusRequest = req
+        return audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun startProgressLoop() {
@@ -47,20 +79,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val posMs = (cursor * 1000L) / sr
                 val durMs = (total * 1000L) / sr
                 val playing = native.isPlaying()
+                val sepProg = if (_uiState.value.isSeparatingStems) native.separationProgress() else _uiState.value.separationProgress
 
                 _uiState.update { s ->
-                    if (s.positionMs != posMs || s.isPlaying != playing || (durMs > 0L && s.durationMs != durMs)) {
+                    if (s.positionMs != posMs || s.isPlaying != playing ||
+                        (durMs > 0L && s.durationMs != durMs) || s.separationProgress != sepProg
+                    ) {
                         s.copy(
                             positionMs = posMs,
                             durationMs = if (durMs > 0L) durMs else s.durationMs,
                             isPlaying = playing,
-                            isStemModeActive = native.isStemModeActive()
+                            isStemModeActive = native.isStemModeActive(),
+                            separationProgress = sepProg
                         )
                     } else {
                         s
                     }
                 }
-                delay(100L)
+                delay(80L)
             }
         }
     }
@@ -97,8 +133,33 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playTrack(track: LocalTrack) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isLoading = true, statusMessage = null) }
+        trackLoadJob?.cancel()
+        stemSeparationJob?.cancel()
+
+        trackLoadJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    currentTrack = track,
+                    isLoading = true,
+                    isSeparatingStems = false,
+                    separationProgress = 0f,
+                    statusMessage = null,
+                    lyrics = LyricsState()
+                )
+            }
+
+            // 1. Guarantee AudioFocus and an active Oboe AAudio stream BEFORE decoding/playing
+            requestAudioFocus()
+            val exclusive = _uiState.value.exclusiveMode
+            val streamOk = native.ensureOutputStarted(exclusive = exclusive)
+            if (!streamOk) {
+                _uiState.update {
+                    it.copy(isLoading = false, statusMessage = "Не удалось открыть аудиопоток Oboe AAudio")
+                }
+                return@launch
+            }
+
+            // 2. Resolve readable local path (cache staging handles Android 13-17 scoped storage reliably)
             val readablePath = MediaLibraryScanner.resolveNativeReadablePath(getApplication(), track)
             if (readablePath == null) {
                 _uiState.update {
@@ -107,6 +168,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
+            // 3. Decode + SoX VHQ resample to exact Oboe hardware rate
             val loaded = native.loadTrack(readablePath)
             if (!loaded) {
                 _uiState.update {
@@ -115,9 +177,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
+            // 4. Re-verify stream is actively running and start playback immediately
+            native.ensureOutputStarted(exclusive = exclusive)
+            native.setPlaybackSpeed(_uiState.value.playbackSpeed)
+            native.setPreservePitch(_uiState.value.preservePitch)
             native.play()
+
             val sr = native.outputSampleRate().coerceAtLeast(1)
             val totalMs = (native.totalFrames() * 1000L) / sr
+            val localLyrics = LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track)
+
             _uiState.update {
                 it.copy(
                     currentTrack = track,
@@ -130,7 +199,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     outputDeviceName = native.outputDeviceName(),
                     isStemModeActive = false,
                     activePreset = StemPresetUi.ORIGINAL,
-                    stems = defaultStems()
+                    stems = defaultStems(),
+                    lyrics = if (localLyrics != null) {
+                        LyricsState(sourceLabel = localLyrics.first, lines = localLyrics.second)
+                    } else {
+                        LyricsState()
+                    }
                 )
             }
         }
@@ -141,8 +215,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             native.pause()
             _uiState.update { it.copy(isPlaying = false) }
         } else {
+            requestAudioFocus()
+            native.ensureOutputStarted(exclusive = _uiState.value.exclusiveMode)
             native.play()
-            _uiState.update { it.copy(isPlaying = true) }
+            _uiState.update {
+                it.copy(
+                    isPlaying = true,
+                    outputDeviceName = native.outputDeviceName()
+                )
+            }
         }
     }
 
@@ -153,6 +234,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         native.seekFrame(targetFrame)
         val sr = native.outputSampleRate().coerceAtLeast(1)
         _uiState.update { it.copy(positionMs = (targetFrame * 1000L) / sr) }
+    }
+
+    fun seekToMs(targetMs: Long) {
+        val sr = native.outputSampleRate().coerceAtLeast(1)
+        val targetFrame = ((targetMs.coerceAtLeast(0L) * sr) / 1000L)
+        native.seekFrame(targetFrame)
+        _uiState.update { it.copy(positionMs = targetMs.coerceAtLeast(0L)) }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        native.setPlaybackSpeed(clamped)
+        _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun togglePreservePitch() {
+        val next = !_uiState.value.preservePitch
+        native.setPreservePitch(next)
+        _uiState.update { it.copy(preservePitch = next) }
     }
 
     fun playNext() {
@@ -185,8 +285,62 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun selectStemQuality(quality: StemQualityUi) {
+        _uiState.update { it.copy(selectedStemQuality = quality) }
+    }
+
+    fun separateCurrentTrack() {
+        val track = _uiState.value.currentTrack
+        if (track == null || track.id == -99L) {
+            _uiState.update { it.copy(statusMessage = "Сначала выбери реальный трек для разбивки") }
+            return
+        }
+        val quality = _uiState.value.selectedStemQuality
+        stemSeparationJob?.cancel()
+        stemSeparationJob = viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isSeparatingStems = true,
+                    separationProgress = 0.02f,
+                    statusMessage = "Разбиваем «${track.title}» (${quality.title})..."
+                )
+            }
+
+            val cacheDir = File(getApplication<Application>().cacheDir, "stems_cache").apply { mkdirs() }
+            val trackKey = "t_${track.id}_${track.title.hashCode().toUInt().toString(16)}"
+            val ok = native.separateLoadedTrack(quality.tierId, cacheDir.absolutePath, trackKey)
+
+            if (ok) {
+                native.applyStemPreset(_uiState.value.activePreset.id)
+                _uiState.update {
+                    it.copy(
+                        isSeparatingStems = false,
+                        separationProgress = 1.0f,
+                        isStemModeActive = true,
+                        statusMessage = "Готово (${quality.title}): можно включать Минус, Акапеллу, Бас и Барабаны!"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isSeparatingStems = false,
+                        separationProgress = 0f,
+                        statusMessage = "Не удалось разбить трек"
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleStemMode(enabled: Boolean) {
+        native.setStemModeActive(enabled)
+        _uiState.update { it.copy(isStemModeActive = native.isStemModeActive()) }
+    }
+
     fun startDemoStemMixer() {
         viewModelScope.launch(Dispatchers.IO) {
+            requestAudioFocus()
+            native.ensureOutputStarted(exclusive = _uiState.value.exclusiveMode)
             val ok = native.loadDemoStems()
             if (ok) {
                 native.applyStemPreset(StemPresetUi.ORIGINAL.id)
@@ -210,7 +364,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         outputDeviceName = native.outputDeviceName(),
                         activePreset = StemPresetUi.ORIGINAL,
                         stems = defaultStems(),
-                        statusMessage = "Запущен 4-стемный тест-сигнал — крути фейдеры и пресеты в реальном времени!"
+                        statusMessage = "Запущен 4-стемный тест-сигнал"
                     )
                 }
             }
@@ -255,6 +409,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun fetchLyricsForCurrentTrack() {
+        val track = _uiState.value.currentTrack ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(lyrics = it.lyrics.copy(isLoading = true, error = null)) }
+
+            val local = LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track)
+            if (local != null) {
+                _uiState.update {
+                    it.copy(lyrics = LyricsState(isLoading = false, sourceLabel = local.first, lines = local.second))
+                }
+                return@launch
+            }
+
+            val fetched = LyricsRepository.fetchFromLrclib(getApplication(), track)
+            fetched.onSuccess { (label, lines) ->
+                _uiState.update {
+                    it.copy(lyrics = LyricsState(isLoading = false, sourceLabel = label, lines = lines))
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(lyrics = LyricsState(isLoading = false, error = err.message ?: "Не удалось загрузить текст"))
+                }
+            }
+        }
+    }
+
     fun filteredTracks(): List<LocalTrack> {
         val state = _uiState.value
         return state.tracks.filter { track ->
@@ -270,6 +450,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         native.release()
     }
 }

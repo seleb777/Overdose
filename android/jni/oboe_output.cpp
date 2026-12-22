@@ -25,7 +25,6 @@ Result OboeAudioOutput::openStreamLocked() {
 
     oboe::Result openRes = builder.openStream(stream_);
     if (openRes != oboe::Result::OK && lastConfig_.exclusiveMode) {
-        // Fallback cleanly to Shared mode if device/Bluetooth rejects Exclusive mode.
         builder.setSharingMode(oboe::SharingMode::Shared);
         openRes = builder.openStream(stream_);
     }
@@ -41,7 +40,11 @@ Result OboeAudioOutput::openStreamLocked() {
         return Result::failure(std::string("Oboe requestStart failed: ") + oboe::convertToText(startRes));
     }
 
-    activeSampleRate_.store(static_cast<std::uint32_t>(stream_->getSampleRate()), std::memory_order_release);
+    const auto negotiatedRate = static_cast<std::uint32_t>(stream_->getSampleRate());
+    activeSampleRate_.store(negotiatedRate, std::memory_order_release);
+    if (engine_ != nullptr && negotiatedRate >= 8000) {
+        engine_->setOutputSampleRate(negotiatedRate);
+    }
     running_.store(true, std::memory_order_release);
     return Result::success();
 }
@@ -50,6 +53,26 @@ Result OboeAudioOutput::start(AudioEngine& engine, const AudioOutputConfig& conf
     stop();
     std::lock_guard<std::mutex> lock(streamMutex_);
     engine_ = &engine;
+    lastConfig_ = config;
+    return openStreamLocked();
+}
+
+Result OboeAudioOutput::ensureStarted(AudioEngine& engine, const AudioOutputConfig& config) {
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    engine_ = &engine;
+
+    if (stream_) {
+        const auto st = stream_->getState();
+        const bool modeMatches = (lastConfig_.exclusiveMode == config.exclusiveMode);
+        if (modeMatches && (st == oboe::StreamState::Started || st == oboe::StreamState::Starting)) {
+            running_.store(true, std::memory_order_release);
+            return Result::success();
+        }
+        stream_->requestStop();
+        stream_->close();
+        stream_.reset();
+    }
+
     lastConfig_ = config;
     return openStreamLocked();
 }
@@ -77,7 +100,7 @@ std::uint32_t OboeAudioOutput::activeSampleRate() const noexcept {
 std::string OboeAudioOutput::activeDeviceName() const {
     std::lock_guard<std::mutex> lock(streamMutex_);
     if (!stream_) {
-        return "Oboe (inactive)";
+        return "Oboe (standby)";
     }
     const char* api = (stream_->getAudioApi() == oboe::AudioApi::AAudio) ? "AAudio" : "OpenSLES";
     const char* mode = (stream_->getSharingMode() == oboe::SharingMode::Exclusive) ? "Exclusive" : "Shared";
@@ -104,7 +127,6 @@ oboe::DataCallbackResult OboeAudioOutput::onAudioReady(
 }
 
 void OboeAudioOutput::onErrorAfterClose(oboe::AudioStream* /*audioStream*/, oboe::Result error) {
-    // Automatically recover when audio route changes (Bluetooth, 3.5mm/USB-C DAC plug/unplug).
     if (error == oboe::Result::ErrorDisconnected && running_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(streamMutex_);
         stream_.reset();

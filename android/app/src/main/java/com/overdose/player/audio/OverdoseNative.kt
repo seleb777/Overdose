@@ -6,12 +6,21 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun startOutput(exclusive: Boolean): Boolean =
         if (handle != 0L) nativeStartOutput(handle, exclusive) else false
 
+    fun ensureOutputStarted(exclusive: Boolean): Boolean =
+        if (handle != 0L) nativeEnsureOutputStarted(handle, exclusive) else false
+
     fun stopOutput() {
         if (handle != 0L) nativeStopOutput(handle)
     }
 
     fun loadTrack(path: String): Boolean =
         if (handle != 0L) nativeLoadTrack(handle, path) else false
+
+    fun separateLoadedTrack(qualityTier: Int, cacheDir: String, trackKey: String): Boolean =
+        if (handle != 0L) nativeSeparateLoadedTrack(handle, qualityTier, cacheDir, trackKey) else false
+
+    fun separationProgress(): Float =
+        if (handle != 0L) nativeGetSeparationProgress(handle) else 0f
 
     fun loadDemoStems(): Boolean =
         if (handle != 0L) nativeLoadDemoStems(handle) else false
@@ -30,6 +39,18 @@ class OverdoseNative(sampleRate: Int = 48000) {
 
     fun seekFrame(frame: Long) {
         if (handle != 0L) nativeSeekFrame(handle, frame)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        if (handle != 0L) nativeSetPlaybackSpeed(handle, speed)
+    }
+
+    fun setPreservePitch(preserve: Boolean) {
+        if (handle != 0L) nativeSetPreservePitch(handle, preserve)
+    }
+
+    fun setStemModeActive(enabled: Boolean) {
+        if (handle != 0L) nativeSetStemModeActive(handle, enabled)
     }
 
     fun cursorFrame(): Long =
@@ -54,7 +75,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
         if (handle != 0L) nativeHasSoxBackend(handle) else false
 
     fun outputDeviceName(): String =
-        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe (inactive)"
+        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe (standby)"
 
     fun setStemGain(stemIndex: Int, gain: Float) {
         if (handle != 0L) nativeSetStemGain(handle, stemIndex, gain)
@@ -82,13 +103,19 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeCreate(sampleRate: Int): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeStartOutput(handle: Long, exclusive: Boolean): Boolean
+    private external fun nativeEnsureOutputStarted(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeStopOutput(handle: Long)
     private external fun nativeLoadTrack(handle: Long, path: String): Boolean
+    private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
+    private external fun nativeGetSeparationProgress(handle: Long): Float
     private external fun nativeLoadDemoStems(handle: Long): Boolean
     private external fun nativePlay(handle: Long)
     private external fun nativePause(handle: Long)
     private external fun nativeStop(handle: Long)
     private external fun nativeSeekFrame(handle: Long, frame: Long)
+    private external fun nativeSetPlaybackSpeed(handle: Long, speed: Float)
+    private external fun nativeSetPreservePitch(handle: Long, preserve: Boolean)
+    private external fun nativeSetStemModeActive(handle: Long, enabled: Boolean)
     private external fun nativeGetCursorFrame(handle: Long): Long
     private external fun nativeGetTotalFrames(handle: Long): Long
     private external fun nativeGetSourceSampleRate(handle: Long): Int

@@ -24,6 +24,12 @@ enum class StemPreset {
     RhythmSection   // Bass + Drums only
 };
 
+enum class StemQualityTier : int {
+    Eco = 0,      // Weak devices: ultra-fast time-domain DSP (<0.5s, low RAM)
+    Balanced = 1, // Mid-range devices: fast spectral STFT separation (1024-pt FFT)
+    Studio = 2    // Flagship devices (e.g. OnePlus 15): high-res STFT HPSS + vocal mask (2048-pt FFT) or ONNX HTDemucs
+};
+
 enum class PlaybackState {
     Stopped,
     Playing,
@@ -74,6 +80,15 @@ struct Result {
         case StemId::Bass:   return "bass";
         case StemId::Other:  return "other";
         default:             return "unknown";
+    }
+}
+
+[[nodiscard]] inline const char* stemQualityName(StemQualityTier tier) noexcept {
+    switch (tier) {
+        case StemQualityTier::Eco:      return "eco";
+        case StemQualityTier::Balanced: return "balanced";
+        case StemQualityTier::Studio:   return "studio";
+        default:                        return "balanced";
     }
 }
 
