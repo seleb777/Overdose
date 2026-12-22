@@ -33,11 +33,11 @@ Testing/
 *.pdb
 
 # Android / Gradle
-android/.gradle/
+**/.gradle/
+**/.cxx/
 android/local.properties
 android/build/
 android/app/build/
-android/.cxx/
 *.apk
 *.aab
 

@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Overdose" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0A0C10</item>
+        <item name="android:navigationBarColor">#FF0A0C10</item>
+        <item name="android:windowBackground">#FF0A0C10</item>
+    </style>
+</resources>

@@ -2,6 +2,7 @@
 #include "overdose/audio_engine.hpp"
 
 #include <jni.h>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -17,6 +18,27 @@ struct OverdoseAndroidSession {
 
 OverdoseAndroidSession* fromHandle(jlong handle) noexcept {
     return reinterpret_cast<OverdoseAndroidSession*>(handle);
+}
+
+overdose::AudioBuffer buildDemoStem(std::uint32_t sampleRate, double seconds, double baseFreq, float amp, bool pulse) {
+    overdose::AudioBuffer buf;
+    buf.format = {sampleRate, 2, 32};
+    const auto frames = static_cast<std::size_t>(sampleRate * seconds);
+    buf.samples.resize(frames * 2);
+
+    constexpr double kTwoPi = 6.28318530717958647692;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(sampleRate);
+        double env = 1.0;
+        if (pulse) {
+            const double beatPhase = std::fmod(t * 2.0, 1.0);
+            env = std::exp(-beatPhase * 6.5);
+        }
+        const float s = static_cast<float>(amp * env * std::sin(kTwoPi * baseFreq * t));
+        buf.samples[i * 2 + 0] = s;
+        buf.samples[i * 2 + 1] = s;
+    }
+    return buf;
 }
 
 } // namespace
@@ -72,6 +94,24 @@ Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobje
     return session->engine.loadTrack(filePath).ok ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeLoadDemoStems(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    if (session == nullptr) {
+        return JNI_FALSE;
+    }
+    overdose::StemPack pack;
+    const std::uint32_t sr = session->engine.outputSampleRate();
+    pack.format = {sr, 2, 32};
+    // 8-second harmonic test stems so user can test live Mute/Solo/Minus/Acapella on device
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Vocals)] = buildDemoStem(sr, 8.0, 523.25, 0.22f, false); // C5
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Drums)]  = buildDemoStem(sr, 8.0, 110.00, 0.30f, true);  // Kick pulse
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = buildDemoStem(sr, 8.0, 65.41,  0.28f, false); // C2 bass
+    pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = buildDemoStem(sr, 8.0, 329.63, 0.18f, false); // E4 pad
+    pack.ready = true;
+    return session->engine.loadStemPack(std::move(pack)).ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativePlay(JNIEnv*, jobject, jlong handle) {
     if (auto* session = fromHandle(handle)) {
@@ -93,10 +133,66 @@ Java_com_overdose_player_audio_OverdoseNative_nativeStop(JNIEnv*, jobject, jlong
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSeekFrame(JNIEnv*, jobject, jlong handle, jlong frame) {
+    if (auto* session = fromHandle(handle)) {
+        if (frame >= 0) {
+            session->engine.seekFrame(static_cast<std::size_t>(frame));
+        }
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetCursorFrame(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session ? static_cast<jlong>(session->engine.cursorFrame()) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetTotalFrames(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session ? static_cast<jlong>(session->engine.totalFrames()) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetSourceSampleRate(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session ? static_cast<jint>(session->engine.sourceSampleRate()) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputSampleRate(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    if (session == nullptr) {
+        return 0;
+    }
+    const auto active = session->output.activeSampleRate();
+    return static_cast<jint>(active > 0 ? active : session->engine.outputSampleRate());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeIsPlaying(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return (session != nullptr && session->engine.state() == overdose::PlaybackState::Playing) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeIsStemModeActive(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return (session != nullptr && session->engine.isStemModeActive()) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeHasSoxBackend(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);
     return (session != nullptr && session->engine.resampler().hasSoxBackend()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputDeviceName(JNIEnv* env, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    const std::string name = session ? session->output.activeDeviceName() : "Oboe (inactive)";
+    return env->NewStringUTF(name.c_str());
 }
 
 JNIEXPORT void JNICALL
@@ -113,6 +209,15 @@ Java_com_overdose_player_audio_OverdoseNative_nativeSetStemMuted(JNIEnv*, jobjec
     if (auto* session = fromHandle(handle)) {
         if (stemIndex >= 0 && stemIndex < static_cast<jint>(overdose::kStemCount)) {
             session->engine.stemMixer().setMuted(static_cast<overdose::StemId>(stemIndex), muted == JNI_TRUE);
+        }
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSetStemSolo(JNIEnv*, jobject, jlong handle, jint stemIndex, jboolean solo) {
+    if (auto* session = fromHandle(handle)) {
+        if (stemIndex >= 0 && stemIndex < static_cast<jint>(overdose::kStemCount)) {
+            session->engine.stemMixer().setSolo(static_cast<overdose::StemId>(stemIndex), solo == JNI_TRUE);
         }
     }
 }
