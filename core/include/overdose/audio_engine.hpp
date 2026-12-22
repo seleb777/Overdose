@@ -90,6 +90,7 @@ public:
     std::size_t render(float* outInterleaved, std::size_t requestedFrames) noexcept;
 
 private:
+    void queueSeekLocked(std::size_t target) noexcept;
     void stopStreamThread() noexcept;
     void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels);
     void ringClear() noexcept;
@@ -106,7 +107,7 @@ private:
     static constexpr std::size_t kWorkWindowFrames = 16384;    // Working window for variable-speed OLA in streaming mode
 
     std::atomic<std::uint32_t> outputSampleRate_;
-    std::uint16_t outputChannels_ = 2;
+    static constexpr std::uint16_t outputChannels_ = 2;
     std::atomic<std::uint32_t> sourceSampleRate_{0};
 
     mutable std::mutex dataMutex_;
@@ -155,6 +156,7 @@ private:
     double grainPhase_ = 0.0;
     double grainAStart_ = 0.0;
     double grainBStart_ = 0.0;
+    bool ended_ = false;  // protected by dataMutex_
     bool grainsInitialized_ = false;
 
     // De-click envelope & pending smooth seek
