@@ -289,10 +289,19 @@ void testStreamingAndWaveformAndAiStaging() {
     // Check at the native output rate, after the 6 ms fade.
     engine.seekFrame(static_cast<std::size_t>((kChunk - 1024 + 512) * engine.outputSampleRate() / 44100) - 400);
     expect(engine.render(out.data(), 512) == 512, "render overlap");
-    expect(near(out[800], 0.5f, 0.003f) && near(out[801], 0.5f, 0.003f), "linear stereo crossfade");
+    expect(near(out[800], 0.5f, 0.003f) && near(out[801], 0.5f, 0.003f), "smooth stereo crossfade");
+    engine.seekFrame(static_cast<std::size_t>((kChunk - 1024 + 256) * engine.outputSampleRate() / 44100) - 400);
+    expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.328125f, 0.002f),
+           "quarter overlap follows smoothstep");
     engine.seekFrame(engine.totalFrames() - 512);
     expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.75f, 0.01f), "tail stays at unity");
     expect(engine.loadCachedAiStems(aiCache, "unit_ai_01").ok, "loadCachedAiStems must succeed");
+
+    expect(engine.prepareAiMix44100(tempWav, aiFrames).ok, "prepare aligned windows");
+    expect(engine.accumulateAiChunkPlanar(0, kChunk, 0, mockOut.data()) &&
+           engine.accumulateAiChunkPlanar(6930, kChunk, 1262, mockOut.data()) &&
+           engine.accumulateAiChunkPlanar(13858, kChunk, 1264, mockOut.data()) &&
+           engine.finalizeAiStems({}, {}).ok, "variable overlaps end at last source frame");
 
     expect(engine.prepareAiMix44100(tempWav, aiFrames).ok, "reopen short track");
     std::vector<float> single(8 * aiFrames, 0.05f);

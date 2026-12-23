@@ -1,7 +1,8 @@
 package com.overdose.player.ui
 
 import android.net.Uri
-import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateColorAsState
@@ -121,6 +122,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.overdose.player.audio.AlbumArtLoader
+import com.overdose.player.audio.AiWindowPlan
+import com.overdose.player.audio.aiThreadLimit
 import com.overdose.player.audio.ArtworkData
 import com.overdose.player.audio.LocalTrack
 import com.overdose.player.audio.PlayerUiState
@@ -151,7 +154,11 @@ fun OverdoseApp(
 ) {
     val state by viewModel.uiState.collectAsState()
     var showNowPlaying by remember { mutableStateOf(false) }
-    BackHandler(enabled = showNowPlaying) { showNowPlaying = false }
+    val expanded = showNowPlaying && state.currentTrack != null
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(expanded) {
+        if (expanded) focusManager.clearFocus()
+    }
     var showStemsSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showLyricsSheet by remember { mutableStateOf(false) }
@@ -162,26 +169,8 @@ fun OverdoseApp(
             .fillMaxSize()
             .background(ObsidianBg)
     ) {
-        if (showNowPlaying && state.currentTrack != null) {
-            NowPlayingScreen(
-                state = state,
-                positionMsFlow = viewModel.positionMs,
-                onCollapse = { showNowPlaying = false },
-                onTogglePlayPause = { viewModel.togglePlayPause() },
-                onPrevious = { viewModel.playPrevious() },
-                onNext = { viewModel.playNext() },
-                onSeekCommit = { viewModel.seekToFraction(it) },
-                onOpenSignalPath = { showSignalPathSheet = true },
-                onOpenStems = { showStemsSheet = true },
-                onOpenSpeed = { showSpeedSheet = true },
-                onOpenLyrics = {
-                    showLyricsSheet = true
-                    if (state.lyrics.lines.isEmpty() && !state.lyrics.isLoading) {
-                        viewModel.fetchLyricsForCurrentTrack()
-                    }
-                }
-            )
-        } else {
+        // Keep the library at its scroll position as the player slides away.
+        Box(if (expanded) Modifier.clearAndSetSemantics {} else Modifier) {
             LibraryScreen(
                 state = state,
                 positionMsFlow = viewModel.positionMs,
@@ -199,6 +188,29 @@ fun OverdoseApp(
                 onNext = { viewModel.playNext() },
                 onOpenStems = { showStemsSheet = true }
             )
+        }
+
+        if (expanded) {
+            SwipeDownPlayer(onDismiss = { showNowPlaying = false }) { collapse ->
+                NowPlayingScreen(
+                    state = state,
+                    positionMsFlow = viewModel.positionMs,
+                    onCollapse = collapse,
+                    onTogglePlayPause = { viewModel.togglePlayPause() },
+                    onPrevious = { viewModel.playPrevious() },
+                    onNext = { viewModel.playNext() },
+                    onSeekCommit = { viewModel.seekToFraction(it) },
+                    onOpenSignalPath = { showSignalPathSheet = true },
+                    onOpenStems = { showStemsSheet = true },
+                    onOpenSpeed = { showSpeedSheet = true },
+                    onOpenLyrics = {
+                        showLyricsSheet = true
+                        if (state.lyrics.lines.isEmpty() && !state.lyrics.isLoading) {
+                            viewModel.fetchLyricsForCurrentTrack()
+                        }
+                    }
+                )
+            }
         }
 
         if (showSignalPathSheet) {
@@ -224,7 +236,8 @@ fun OverdoseApp(
             ) {
                 StemsSheetContent(
                     state = state,
-                    onSelectQuality = { viewModel.selectStemQuality(it) },
+                    onSelectQuality = viewModel::selectStemQuality,
+                    onCustomAi = viewModel::setCustomAi,
                     onDownloadModel = { viewModel.downloadAiModel() },
                     onDeleteModel = { viewModel.deleteAiModel() },
                     onSeparateCurrentTrack = { viewModel.separateCurrentTrack() },
@@ -818,7 +831,7 @@ private fun NowPlayingScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("СЕЙЧАС ИГРАЕТ", color = TextPrimary.copy(alpha = 0.65f), fontSize = 10.sp, letterSpacing = 1.6.sp)
                     Text(
-                        text = if (state.isStemModeActive) "4-STEMS · ${state.selectedStemQuality.title.uppercase()}" else "OVERDOSE ENGINE",
+                        text = if (state.isStemModeActive) "4-STEMS · ${state.loadedStemLabel.uppercase()}" else "OVERDOSE ENGINE",
                         color = if (state.isStemModeActive) AccentViolet else AccentMint,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1239,9 +1252,46 @@ private fun SignalStepRow(title: String, detail: String) {
 }
 
 @Composable
+private fun CustomAiControls(state: PlayerUiState, onChange: (Int, Int) -> Unit) {
+    val enabled = !state.isSeparatingStems
+    val percent = state.customOverlap
+    val workers = state.customThreads
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(SurfaceElevated).padding(14.dp)
+    ) {
+        Text("Перекрытие от $percent%", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Slider(
+            value = percent.toFloat(), enabled = enabled, valueRange = 5f..40f, steps = 6,
+            onValueChange = { onChange(it.roundToInt(), workers) },
+            colors = SliderDefaults.colors(thumbColor = AccentViolet, activeTrackColor = AccentViolet)
+        )
+        Text("Меньше — быстрее. Больше — плавнее переходы между фрагментами.",
+            color = TextSecondary, fontSize = 12.sp)
+        Spacer(Modifier.height(12.dp))
+        Text("Потоки процессора · $workers", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        if (aiThreadLimit > 1) {
+            Slider(
+                value = workers.toFloat(), enabled = enabled, valueRange = 1f..aiThreadLimit.toFloat(),
+                steps = aiThreadLimit - 2, onValueChange = { onChange(percent, it.roundToInt()) },
+                colors = SliderDefaults.colors(thumbColor = AccentViolet, activeTrackColor = AccentViolet)
+            )
+            Text("Если телефон греется или звук прерывается, уменьшите число потоков.",
+                color = TextSecondary, fontSize = 12.sp)
+        }
+        if (state.durationMs > 0) {
+            val plan = AiWindowPlan(state.durationMs * 44100L / 1000L, percent)
+            Spacer(Modifier.height(8.dp))
+            Text("Фрагментов без кэша ≈ ${plan.count}", color = AccentCyan, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
 private fun StemsSheetContent(
     state: PlayerUiState,
     onSelectQuality: (StemQualityUi) -> Unit,
+    onCustomAi: (Int, Int) -> Unit,
     onDownloadModel: () -> Unit,
     onDeleteModel: () -> Unit,
     onSeparateCurrentTrack: () -> Unit,
@@ -1320,7 +1370,7 @@ private fun StemsSheetContent(
                         }
                     }
                     if (state.isAiModelDownloaded && !state.isDownloadingModel) {
-                        IconButton(onClick = onDeleteModel, modifier = Modifier.size(32.dp)) {
+                        IconButton(onClick = onDeleteModel, enabled = !state.isSeparatingStems, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить модель", tint = TextSecondary, modifier = Modifier.size(18.dp))
                         }
                     } else if (!state.isDownloadingModel) {
@@ -1350,42 +1400,32 @@ private fun StemsSheetContent(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Quality selector (Fast DSP | AI Balanced | AI Studio)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            StemQualityUi.entries.forEach { tier ->
-                val selected = state.selectedStemQuality == tier
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (selected) AccentViolet.copy(alpha = 0.25f) else SurfaceElevated,
-                    modifier = Modifier
-                        .weight(1f)
-                        .border(1.dp, if (selected) AccentViolet else Color.Transparent, RoundedCornerShape(12.dp))
-                        .clickable { onSelectQuality(tier) }
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
-                        Text(
-                            text = tier.title,
-                            color = if (selected) TextPrimary else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = tier.subtitle,
-                            color = TextSecondary,
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+        StemQualityUi.entries.chunked(2).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { tier ->
+                    val selected = state.selectedStemQuality == tier
+                    val shape = RoundedCornerShape(12.dp)
+                    Surface(
+                        shape = shape,
+                        color = if (selected) AccentViolet.copy(alpha = 0.25f) else SurfaceElevated,
+                        modifier = Modifier.weight(1f)
+                            .border(1.dp, if (selected) AccentViolet else Color.Transparent, shape)
+                            .clickable(enabled = !state.isSeparatingStems) { onSelectQuality(tier) }
+                    ) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(tier.title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Text(tier.subtitle, color = TextSecondary, fontSize = 11.sp)
+                        }
                     }
                 }
             }
+            Spacer(Modifier.height(8.dp))
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        if (state.selectedStemQuality == StemQualityUi.AI_CUSTOM) {
+            CustomAiControls(state, onCustomAi)
+            Spacer(Modifier.height(8.dp))
+        }
 
         if (state.isSeparatingStems) {
             LinearProgressIndicator(
@@ -1411,7 +1451,7 @@ private fun StemsSheetContent(
                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (state.isStemModeActive) "Загрузить стемы (${state.selectedStemQuality.title})" else "Разбить трек (${state.selectedStemQuality.title})",
+                    text = "Разбить трек · ${state.selectedStemQuality.title}",
                     fontWeight = FontWeight.SemiBold
                 )
             }

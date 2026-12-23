@@ -32,7 +32,8 @@ enum class StemPresetUi(val id: Int, val label: String) {
 enum class StemQualityUi(val tierId: Int, val title: String, val subtitle: String) {
     ECO(0, "Быстрый", "DSP · без модели"),
     AI_BALANCED(1, "AI Баланс", "HTDemucs · 10%"),
-    AI_STUDIO(2, "AI Студия", "HTDemucs · 25%")
+    AI_STUDIO(2, "AI Студия", "HTDemucs · 25%"),
+    AI_CUSTOM(3, "Свой режим", "HTDemucs · вручную")
 }
 
 data class LyricLine(
@@ -70,6 +71,9 @@ data class PlayerUiState(
     val separationProgress: Float = 0f,
     val separationStage: String = "",
     val selectedStemQuality: StemQualityUi = StemQualityUi.AI_STUDIO,
+    val customOverlap: Int = 15,
+    val customThreads: Int = minOf(4, aiThreadLimit),
+    val loadedStemLabel: String = "",
     val isAiModelDownloaded: Boolean = false,
     val isDownloadingModel: Boolean = false,
     val modelDownloadProgress: Float = 0f,

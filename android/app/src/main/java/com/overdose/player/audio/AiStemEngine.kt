@@ -17,7 +17,6 @@ import java.security.MessageDigest
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CancellationException
-import kotlin.math.max
 
 /**
  * On-device neural stem separation powered by Meta HTDemucs v4 ONNX (FP16 weights, ~166 MB)
@@ -28,7 +27,6 @@ import kotlin.math.max
 object AiStemEngine {
     const val MODEL_FILENAME = "htdemucs_fp16weights.onnx"
     const val MODEL_URL = "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx"
-    const val N_SAMPLES = 343_980
     // SHA-256 from the published StemSplitio FP16 weights file.
     private const val MODEL_SHA256 = "d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a"
     private const val MIN_VALID_BYTES = 100L * 1024L * 1024L // 100 MB sanity threshold
@@ -116,7 +114,7 @@ object AiStemEngine {
         trackPath: String,
         cacheDir: String,
         trackKey: String,
-        overlapRatio: Float,
+        overlapPercent: Int,
         threads: Int,
         onProgress: (Float, String) -> Unit
     ): Result<Unit> = runCatching {
@@ -156,8 +154,7 @@ object AiStemEngine {
             onProgress(0.06f, "Загрузка нейросети HTDemucs...")
             val session = OrtSession.SessionOptions().use { opts ->
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                val cores = Runtime.getRuntime().availableProcessors()
-                opts.setIntraOpNumThreads(threads.coerceIn(1, max(1, cores - 1)))
+                opts.setIntraOpNumThreads(threads.coerceIn(1, aiThreadLimit))
                 opts.addConfigEntry("session.intra_op.allow_spinning", "0")
                 env.createSession(model.absolutePath, opts)
             }
@@ -165,11 +162,8 @@ object AiStemEngine {
             session.use {
                 val inputName = session.inputNames.single { it == "mix" }
                 val outputName = session.outputNames.single { it == "stems" }
-                val overlap = (N_SAMPLES * overlapRatio.coerceIn(0.05f, 0.4f)).toInt()
-                val stride = N_SAMPLES - overlap
-                // The first window already covers N_SAMPLES, including its tail.
-                val remaining = (totalFrames - N_SAMPLES).coerceAtLeast(0L)
-                val totalChunks = 1 + ((remaining + stride - 1L) / stride).toInt()
+                val plan = AiWindowPlan(totalFrames, overlapPercent)
+                val totalChunks = plan.count
 
                 // JNI and ORT share two native-order buffers for the whole track.
                 val input = planarBuffer(2)
@@ -181,14 +175,14 @@ object AiStemEngine {
                         val outputs = mapOf(outputName to stems)
                         for (index in 0 until totalChunks) {
                             currentCoroutineContext().ensureActive()
-                            val start = index.toLong() * stride
+                            val start = plan.start(index)
                             onProgress(0.08f + 0.84f * index / totalChunks, "HTDemucs AI · фрагмент ${index + 1} / $totalChunks")
                             check(native.readAiChunkPlanar(start, N_SAMPLES, input)) {
                                 "Не удалось прочитать фрагмент HTDemucs"
                             }
                             session.run(inputs, outputs).close()
                             currentCoroutineContext().ensureActive()
-                            check(native.accumulateAiChunkPlanar(start, N_SAMPLES, overlap, output)) {
+                            check(native.accumulateAiChunkPlanar(start, N_SAMPLES, plan.overlap(index), output)) {
                                 "Ошибка сборки AI-фрагмента ${index + 1}"
                             }
                         }

@@ -45,15 +45,15 @@ public:
     Result prepareAiMix44100(const std::filesystem::path& path, std::size_t& outTotalFrames);
     /// Writes planar [2, chunkFrames] (L then R, zero-padded at tail) for ONNX "mix" tensor.
     bool readAiChunkPlanar(std::size_t startFrame, std::size_t chunkFrames, float* outPlanar) const noexcept;
-    /// Accumulates ONNX output [4, 2, chunkFrames] (0=Drums,1=Bass,2=Other,3=Vocals) with linear overlap-add fade.
-    /// Submit windows in order, starting at zero, with stride chunkFrames - overlapFrames.
+    /// Accumulates ONNX output [4, 2, chunkFrames] (0=Drums,1=Bass,2=Other,3=Vocals) with a smooth complementary crossfade.
+    /// Submit windows in order, starting at zero, with the actual overlap against the previous window.
     bool accumulateAiChunkPlanar(
         std::size_t startFrame,
         std::size_t chunkFrames,
         std::size_t overlapFrames,
         const float* stemsPlanar
     ) noexcept;
-    /// Normalizes accumulators, caches 4 WAVs, resamples to outputSampleRate_, enables live stem mode, and frees AI buffers.
+    /// Caches 4 WAVs, resamples to outputSampleRate_, enables live stem mode, and frees AI buffers.
     Result finalizeAiStems(const std::filesystem::path& cacheDir, const std::string& trackKey);
     /// Loads cached HTDemucs stems from cacheDir/<trackKey>_htdemucs/ instantaneously.
     Result loadCachedAiStems(const std::filesystem::path& cacheDir, const std::string& trackKey);

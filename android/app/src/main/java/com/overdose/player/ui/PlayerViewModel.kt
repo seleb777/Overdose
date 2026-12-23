@@ -18,6 +18,7 @@ import com.overdose.player.audio.PlayerUiState
 import com.overdose.player.audio.StemPresetUi
 import com.overdose.player.audio.StemQualityUi
 import com.overdose.player.audio.defaultStems
+import com.overdose.player.audio.aiThreadLimit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -49,7 +50,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var modelDownloadJob: Job? = null
     private var activeReadablePath: String? = null
 
-    private val _uiState = MutableStateFlow(PlayerUiState())
+    private val aiPreferences = application.getSharedPreferences("ai_separation", Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(PlayerUiState(
+        customOverlap = aiPreferences.getInt("overlap", 15).coerceIn(5, 40),
+        customThreads = aiPreferences.getInt("threads", 4).coerceIn(1, aiThreadLimit)
+    ))
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     // Keep playback ticks separate from library and player state.
@@ -211,7 +216,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
                             sourceSampleRate = native.sourceSampleRate(), outputSampleRate = rate,
                             outputDeviceName = device, exclusiveMode = device == "Oboe Excl",
-                            isStemModeActive = false, stemsReady = false, stems = defaultStems(),
+                            isStemModeActive = false, stemsReady = false, loadedStemLabel = "", stems = defaultStems(),
                             activePreset = StemPresetUi.ORIGINAL, waveformPeaks = emptyList(),
                             separationProgress = 0f, separationStage = "", lyrics = LyricsState()
                         )
@@ -240,7 +245,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _positionMs.value = 0L
                 _uiState.update {
                     it.copy(currentTrack = null, isLoading = false, isPlaying = false, durationMs = 0,
-                        isStemModeActive = false, stemsReady = false, waveformPeaks = emptyList(),
+                        isStemModeActive = false, stemsReady = false, loadedStemLabel = "", waveformPeaks = emptyList(),
                         lyrics = LyricsState(), statusMessage = track.title + " · " + e.message)
                 }
             }
@@ -338,7 +343,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectStemQuality(quality: StemQualityUi) {
-        _uiState.update { it.copy(selectedStemQuality = quality) }
+        if (stemSeparationJob?.isActive != true) _uiState.update { it.copy(selectedStemQuality = quality) }
+    }
+
+    fun setCustomAi(overlap: Int, threads: Int) {
+        if (stemSeparationJob?.isActive == true) return
+        val percent = overlap.coerceIn(5, 40)
+        val workers = threads.coerceIn(1, aiThreadLimit)
+        _uiState.update { it.copy(customOverlap = percent, customThreads = workers) }
+        aiPreferences.edit().putInt("overlap", percent).putInt("threads", workers).apply()
     }
 
     fun downloadAiModel() {
@@ -407,7 +420,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        val quality = _uiState.value.selectedStemQuality
+        val settings = _uiState.value
+        val quality = settings.selectedStemQuality
         if (quality != StemQualityUi.ECO && !AiStemEngine.isModelDownloaded(getApplication())) {
             _uiState.update {
                 it.copy(
@@ -441,7 +455,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 isSeparatingStems = false,
                                 separationProgress = 1f,
-                                separationStage = "Готово (Быстрый DSP)",
+                                separationStage = "Готово (Быстрый DSP)", loadedStemLabel = quality.title,
                                 stemsReady = true, isStemModeActive = true
                             )
                         }
@@ -457,9 +471,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                // Real Meta HTDemucs v4 ONNX neural separation!
-                val overlap = if (quality == StemQualityUi.AI_STUDIO) 0.25f else 0.10f
-                val threads = if (quality == StemQualityUi.AI_STUDIO) 6 else 4
+                val (overlap, threads) = when (quality) {
+                    StemQualityUi.AI_CUSTOM -> settings.customOverlap to settings.customThreads
+                    StemQualityUi.AI_STUDIO -> 25 to 6
+                    StemQualityUi.AI_BALANCED -> 10 to 4
+                    StemQualityUi.ECO -> return@launch
+                }
+                val label = "${quality.title} · $overlap%"
                 _uiState.update {
                     it.copy(
                         isSeparatingStems = true,
@@ -473,8 +491,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     native = native,
                     trackPath = path,
                     cacheDir = cacheDir.absolutePath,
-                    trackKey = "${trackKey}_${quality.name.lowercase(Locale.US)}",
-                    overlapRatio = overlap,
+                    // Equivalent presets share audio. Thread count only affects scheduling.
+                    trackKey = "${trackKey}_aligned_$overlap",
+                    overlapPercent = overlap,
                     threads = threads
                 ) { frac, stage ->
                     _uiState.update {
@@ -488,7 +507,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             isSeparatingStems = false,
                             separationProgress = 1f,
-                            separationStage = "Готово (${quality.title})",
+                            separationStage = "Готово ($label)", loadedStemLabel = label,
                             stemsReady = true, isStemModeActive = true
                         )
                     }

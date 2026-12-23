@@ -668,7 +668,9 @@ bool AudioEngine::accumulateAiChunkPlanar(
         const float* right = left + chunkFrames;
         float* dst = aiAccum_[kOnnxToOverdose[s]].data() + startFrame * 2;
         for (std::size_t i = 0; i < blend; ++i) {
-            const float w = static_cast<float>(i + 1) * step;
+            // Smoothstep reduces the contribution of the unreliable window edges.
+            const float t = static_cast<float>(i + 1) * step;
+            const float w = t * t * (3.0f - 2.0f * t);
             dst[2*i] += w * (left[i] - dst[2*i]);
             dst[2*i + 1] += w * (right[i] - dst[2*i + 1]);
         }
