@@ -175,19 +175,18 @@ Java_com_overdose_player_audio_OverdoseNative_nativeReadAiChunkPlanar(
     jlong handle,
     jlong startFrame,
     jint chunkFrames,
-    jfloatArray outPlanar
+    jobject outPlanar
 ) {
     auto* session = fromHandle(handle);
     if (session == nullptr || outPlanar == nullptr || startFrame < 0 || chunkFrames <= 0) return JNI_FALSE;
-    if (chunkFrames > env->GetArrayLength(outPlanar) / 2) return JNI_FALSE;
-    jfloat* ptr = env->GetFloatArrayElements(outPlanar, nullptr);
+    if (chunkFrames > env->GetDirectBufferCapacity(outPlanar) / 2) return JNI_FALSE;
+    jfloat* ptr = static_cast<float*>(env->GetDirectBufferAddress(outPlanar));
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.readAiChunkPlanar(
         static_cast<std::size_t>(startFrame),
         static_cast<std::size_t>(chunkFrames),
         ptr
     );
-    env->ReleaseFloatArrayElements(outPlanar, ptr, ok ? 0 : JNI_ABORT);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -199,14 +198,14 @@ Java_com_overdose_player_audio_OverdoseNative_nativeAccumulateAiChunkPlanar(
     jlong startFrame,
     jint chunkFrames,
     jint overlapFrames,
-    jfloatArray stemsPlanar
+    jobject stemsPlanar
 ) {
     auto* session = fromHandle(handle);
     if (session == nullptr || stemsPlanar == nullptr || startFrame < 0 || chunkFrames <= 0 || overlapFrames < 0) {
         return JNI_FALSE;
     }
-    if (chunkFrames > env->GetArrayLength(stemsPlanar) / 8) return JNI_FALSE;
-    jfloat* ptr = env->GetFloatArrayElements(stemsPlanar, nullptr);
+    if (chunkFrames > env->GetDirectBufferCapacity(stemsPlanar) / 8) return JNI_FALSE;
+    jfloat* ptr = static_cast<float*>(env->GetDirectBufferAddress(stemsPlanar));
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.accumulateAiChunkPlanar(
         static_cast<std::size_t>(startFrame),
@@ -214,7 +213,6 @@ Java_com_overdose_player_audio_OverdoseNative_nativeAccumulateAiChunkPlanar(
         static_cast<std::size_t>(overlapFrames),
         ptr
     );
-    env->ReleaseFloatArrayElements(stemsPlanar, ptr, JNI_ABORT);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 

@@ -600,7 +600,7 @@ Result AudioEngine::prepareAiMix44100(const std::filesystem::path& path, std::si
     for (auto& buf : aiAccum_) {
         buf.assign(frames * 2, 0.0f);
     }
-    aiWeights_.assign(frames, 0.0f);
+    aiCoveredFrames_ = 0;
 
     outTotalFrames = frames;
     return Result::success();
@@ -642,12 +642,14 @@ bool AudioEngine::accumulateAiChunkPlanar(
     }
 
     std::lock_guard<std::mutex> lock(aiMutex_);
-    if (aiWeights_.empty() || startFrame >= aiTotalFrames_) {
+    if (startFrame >= aiTotalFrames_ || overlapFrames > chunkFrames / 2 ||
+        aiCoveredFrames_ == aiTotalFrames_ || startFrame > aiCoveredFrames_ ||
+        aiCoveredFrames_ - startFrame != (startFrame == 0 ? 0 : overlapFrames)) {
         return false;
     }
 
     const std::size_t copyFrames = std::min(chunkFrames, aiTotalFrames_ - startFrame);
-    const std::size_t safeOverlap = std::min(overlapFrames, chunkFrames / 2u);
+    const std::size_t blend = aiCoveredFrames_ - startFrame;
 
     // HTDemucs ONNX output stem order: 0=drums, 1=bass, 2=other, 3=vocals
     // Overdose StemId enum order:      0=Vocals, 1=Drums, 2=Bass, 3=Other
@@ -658,32 +660,24 @@ bool AudioEngine::accumulateAiChunkPlanar(
         static_cast<std::size_t>(StemId::Vocals)
     };
 
-    const std::size_t stemStride = 2u * chunkFrames;
-    for (std::size_t i = 0; i < copyFrames; ++i) {
-        float w = 1.0f;
-        if (safeOverlap > 0) {
-            if (i < safeOverlap) {
-                w = static_cast<float>(i) / static_cast<float>(safeOverlap);
-            } else if (i >= (chunkFrames - safeOverlap)) {
-                w = static_cast<float>(chunkFrames - 1u - i) / static_cast<float>(safeOverlap);
-            }
+    // Only the leading overlap has an earlier prediction. Complementary ramps
+    // sum to one, so no weight track or final normalization pass is needed.
+    const float step = 1.0f / static_cast<float>(blend + 1);
+    for (std::size_t s = 0; s < kStemCount; ++s) {
+        const float* left = stemsPlanar + s * 2 * chunkFrames;
+        const float* right = left + chunkFrames;
+        float* dst = aiAccum_[kOnnxToOverdose[s]].data() + startFrame * 2;
+        for (std::size_t i = 0; i < blend; ++i) {
+            const float w = static_cast<float>(i + 1) * step;
+            dst[2*i] += w * (left[i] - dst[2*i]);
+            dst[2*i + 1] += w * (right[i] - dst[2*i + 1]);
         }
-        // Guarantee non-zero weight on very first/last edge sample
-        w = std::max(w, 1e-4f);
-
-        const std::size_t dstFrame = startFrame + i;
-        aiWeights_[dstFrame] += w;
-        const std::size_t dstIdx = dstFrame * 2u;
-
-        for (std::size_t onnxIdx = 0; onnxIdx < kStemCount; ++onnxIdx) {
-            const float* srcL = stemsPlanar + onnxIdx * stemStride;
-            const float* srcR = srcL + chunkFrames;
-            auto& dst = aiAccum_[kOnnxToOverdose[onnxIdx]];
-            dst[dstIdx + 0] += srcL[i] * w;
-            dst[dstIdx + 1] += srcR[i] * w;
+        for (std::size_t i = blend; i < copyFrames; ++i) {
+            dst[2*i] = left[i];
+            dst[2*i + 1] = right[i];
         }
     }
-
+    aiCoveredFrames_ = startFrame + copyFrames;
     return true;
 }
 
@@ -691,20 +685,14 @@ Result AudioEngine::finalizeAiStems(const std::filesystem::path& cacheDir, const
     StemPack pack;
     {
         std::lock_guard<std::mutex> lock(aiMutex_);
-        if (aiTotalFrames_ == 0 || aiWeights_.empty()) {
-            return Result::failure("No AI staging stems to finalize");
+        if (aiTotalFrames_ == 0 || aiCoveredFrames_ != aiTotalFrames_) {
+            return Result::failure("Incomplete AI staging stems");
         }
 
         pack.format = {44100, 2, 32};
         for (std::size_t s = 0; s < kStemCount; ++s) {
             pack.stems[s].format = pack.format;
             pack.stems[s].samples = std::move(aiAccum_[s]);
-            auto& samples = pack.stems[s].samples;
-            for (std::size_t f = 0; f < aiTotalFrames_; ++f) {
-                const float invW = 1.0f / std::max(aiWeights_[f], 1e-8f);
-                samples[f * 2 + 0] *= invW;
-                samples[f * 2 + 1] *= invW;
-            }
         }
         pack.ready = true;
     }
@@ -760,7 +748,7 @@ void AudioEngine::releaseAiStagingBuffers() noexcept {
     for (auto& buf : aiAccum_) {
         std::vector<float>().swap(buf);
     }
-    std::vector<float>().swap(aiWeights_);
+    aiCoveredFrames_ = 0;
 }
 
 void AudioEngine::play() noexcept {
@@ -836,7 +824,7 @@ std::size_t AudioEngine::totalFrames() const noexcept {
 }
 
 void AudioEngine::sampleFrameLocked(
-    bool useStems,
+    const float* gains,
     double framePos,
     std::size_t maxFrames,
     float* outFrame
@@ -853,12 +841,7 @@ void AudioEngine::sampleFrameLocked(
     const std::size_t i1 = std::min(i0 + 1u, maxFrames - 1u);
     const float frac = static_cast<float>(framePos - static_cast<double>(i0));
 
-    if (useStems) {
-        std::array<float, kStemCount> gains{};
-        for (std::size_t s = 0; s < kStemCount; ++s) {
-            gains[s] = stemPack_.stems[s].empty() ? 0.0f : stemMixer_.effectiveGain(static_cast<StemId>(s));
-        }
-
+    if (gains) {
         for (std::uint16_t ch = 0; ch < channels; ++ch) {
             float sum = 0.0f;
             for (std::size_t s = 0; s < kStemCount; ++s) {
@@ -1098,6 +1081,16 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
         return 0;
     }
 
+    // Snapshot the mixer once per callback, including both pitch-lock grains.
+    std::array<float, kStemCount> gains{};
+    if (useStems && !unitySpeed) {
+        for (std::size_t s = 0; s < kStemCount; ++s) {
+            if (!stemPack_.stems[s].empty())
+                gains[s] = stemMixer_.effectiveGain(static_cast<StemId>(s));
+        }
+    }
+    const float* stemGains = useStems ? gains.data() : nullptr;
+
     if (unitySpeed) {
         const std::size_t cursor = static_cast<std::size_t>(cursorFrameFrac_);
         if (cursor >= maxFrames) {
@@ -1143,7 +1136,7 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
                 state_.store(PlaybackState::Stopped, std::memory_order_release);
                 break;
             }
-            sampleFrameLocked(useStems, cursorFrameFrac_, maxFrames, frameSample);
+            sampleFrameLocked(stemGains, cursorFrameFrac_, maxFrames, frameSample);
             fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep);
             const std::size_t base = f * channels;
             for (std::uint16_t ch = 0; ch < channels; ++ch) {
@@ -1177,8 +1170,8 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
 
             const float wA = hannWindow(phaseA / grainSize);
             const float wB = hannWindow(phaseB / grainSize);
-            sampleFrameLocked(useStems, grainAStart_ + phaseA, maxFrames, sampleA);
-            sampleFrameLocked(useStems, grainBStart_ + phaseB, maxFrames, sampleB);
+            sampleFrameLocked(stemGains, grainAStart_ + phaseA, maxFrames, sampleA);
+            sampleFrameLocked(stemGains, grainBStart_ + phaseB, maxFrames, sampleB);
 
             fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep);
             const std::size_t base = f * channels;

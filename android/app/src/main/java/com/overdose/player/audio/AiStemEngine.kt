@@ -10,6 +10,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.nio.file.Files
@@ -104,6 +106,10 @@ object AiStemEngine {
         }
     }.onFailure { if (it is CancellationException) throw it }
 
+    private fun planarBuffer(channels: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(channels * N_SAMPLES * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+
     suspend fun separateWithHtDemucs(
         context: Context,
         native: OverdoseNative,
@@ -131,7 +137,6 @@ object AiStemEngine {
             error("Не удалось декодировать трек для AI-разбивки")
         }
 
-        var session: OrtSession? = null
         try {
             // Also verify pre-existing downloads before handing them to the native runtime.
             val digest = MessageDigest.getInstance("SHA-256")
@@ -149,56 +154,55 @@ object AiStemEngine {
             }
             val env = OrtEnvironment.getEnvironment()
             onProgress(0.06f, "Загрузка нейросети HTDemucs...")
-            session = OrtSession.SessionOptions().use { opts ->
+            val session = OrtSession.SessionOptions().use { opts ->
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                opts.setIntraOpNumThreads(threads.coerceIn(1, 8))
+                val cores = Runtime.getRuntime().availableProcessors()
+                opts.setIntraOpNumThreads(threads.coerceIn(1, max(1, cores - 1)))
+                opts.addConfigEntry("session.intra_op.allow_spinning", "0")
                 env.createSession(model.absolutePath, opts)
             }
 
-            val inputName = session.inputNames.single { it == "mix" }
-            val outputName = session.outputNames.single { it == "stems" }
+            session.use {
+                val inputName = session.inputNames.single { it == "mix" }
+                val outputName = session.outputNames.single { it == "stems" }
+                val overlap = (N_SAMPLES * overlapRatio.coerceIn(0.05f, 0.4f)).toInt()
+                val stride = N_SAMPLES - overlap
+                // The first window already covers N_SAMPLES, including its tail.
+                val remaining = (totalFrames - N_SAMPLES).coerceAtLeast(0L)
+                val totalChunks = 1 + ((remaining + stride - 1L) / stride).toInt()
 
-            val overlap = (N_SAMPLES * overlapRatio.coerceIn(0.05f, 0.4f)).toInt()
-            val stride = max(1, N_SAMPLES - overlap)
-            val totalChunks = max(1, ((totalFrames + stride - 1L) / stride).toInt())
-
-            val inputShape = longArrayOf(1L, 2L, N_SAMPLES.toLong())
-            val inputPlanar = FloatArray(2 * N_SAMPLES)
-            val outputPlanar = FloatArray(4 * 2 * N_SAMPLES)
-
-            for (chunkIdx in 0 until totalChunks) {
-                currentCoroutineContext().ensureActive()
-                val startFrame = chunkIdx.toLong() * stride.toLong()
-                if (startFrame >= totalFrames) break
-
-                val frac = 0.08f + 0.84f * (chunkIdx.toFloat() / totalChunks.toFloat())
-                onProgress(frac, "HTDemucs AI · чанк ${chunkIdx + 1} / $totalChunks")
-
-                val readOk = native.readAiChunkPlanar(startFrame, N_SAMPLES, inputPlanar)
-                check(readOk) { "Не удалось прочитать фрагмент HTDemucs" }
-
-                val fb = FloatBuffer.wrap(inputPlanar)
-                OnnxTensor.createTensor(env, fb, inputShape).use { inputTensor ->
-                    session.run(mapOf(inputName to inputTensor)).use { results ->
-                        val outTensor = results.get(outputName).orElse(results.get(0)) as OnnxTensor
-                        check(outTensor.info.shape.contentEquals(longArrayOf(1, 4, 2, N_SAMPLES.toLong())))
-                        outTensor.floatBuffer.get(outputPlanar)
+                // JNI and ORT share two native-order buffers for the whole track.
+                val input = planarBuffer(2)
+                val output = planarBuffer(8)
+                val n = N_SAMPLES.toLong()
+                OnnxTensor.createTensor(env, input, longArrayOf(1, 2, n)).use { mix ->
+                    OnnxTensor.createTensor(env, output, longArrayOf(1, 4, 2, n)).use { stems ->
+                        val inputs = mapOf(inputName to mix)
+                        val outputs = mapOf(outputName to stems)
+                        for (index in 0 until totalChunks) {
+                            currentCoroutineContext().ensureActive()
+                            val start = index.toLong() * stride
+                            onProgress(0.08f + 0.84f * index / totalChunks, "HTDemucs AI · фрагмент ${index + 1} / $totalChunks")
+                            check(native.readAiChunkPlanar(start, N_SAMPLES, input)) {
+                                "Не удалось прочитать фрагмент HTDemucs"
+                            }
+                            session.run(inputs, outputs).close()
+                            currentCoroutineContext().ensureActive()
+                            check(native.accumulateAiChunkPlanar(start, N_SAMPLES, overlap, output)) {
+                                "Ошибка сборки AI-фрагмента ${index + 1}"
+                            }
+                        }
                     }
                 }
-
-                currentCoroutineContext().ensureActive()
-                val accOk = native.accumulateAiChunkPlanar(startFrame, N_SAMPLES, overlap, outputPlanar)
-                if (!accOk) error("Ошибка сборки AI-чанка ${chunkIdx + 1}")
             }
 
-            onProgress(0.95f, "Нормализация и сохранение 4 стемов...")
+            onProgress(0.95f, "Сохранение 4 стемов...")
             currentCoroutineContext().ensureActive()
             if (!native.finalizeAiStems(cacheDir, trackKey)) {
                 error("Не удалось финализировать AI-стемы")
             }
             onProgress(1f, "Готово (Meta HTDemucs v4)")
         } finally {
-            runCatching { session?.close() }
             native.releaseAiStaging()
         }
     }.onFailure { if (it is CancellationException) throw it }

@@ -52,7 +52,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
-    // Isolated high-frequency flow so 120Hz UI only recomposes the progress bar/timer — ZERO full-screen jank!
+    // Keep playback ticks separate from library and player state.
     private val _positionMs = MutableStateFlow(0L)
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
@@ -92,6 +92,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun startProgressLoop() {
         viewModelScope.launch {
             while (isActive) {
+                val snap = _uiState.value
+                if (snap.currentTrack == null || snap.isLoading) {
+                    delay(200L)
+                    continue
+                }
                 val sr = native.outputSampleRate().coerceAtLeast(1)
                 val cursor = native.cursorFrame()
                 val total = native.totalFrames()
@@ -103,24 +108,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _positionMs.value = posMs
                 }
 
-                val snap = _uiState.value
-                if (snap.currentTrack == null || snap.isLoading) {
-                    delay(100L)
-                    continue
-                }
+                val stemsActive = native.isStemModeActive()
                 if (snap.isPlaying != playing ||
                     (durMs > 0L && snap.durationMs != durMs) ||
-                    snap.isStemModeActive != native.isStemModeActive()
+                    snap.isStemModeActive != stemsActive
                 ) {
                     _uiState.update { s ->
                         s.copy(
                             isPlaying = playing,
                             durationMs = if (durMs > 0L) durMs else s.durationMs,
-                            isStemModeActive = native.isStemModeActive()
+                            isStemModeActive = stemsActive
                         )
                     }
                 }
-                delay(100L)
+                delay(if (playing) 100L else 400L)
             }
         }
     }

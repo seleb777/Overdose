@@ -6,6 +6,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -82,6 +90,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -657,11 +667,11 @@ private fun MiniPlayerBar(
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 10.dp)
             .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.horizontalGradient(
+            .drawBehind {
+                drawRect(Brush.horizontalGradient(
                     colors = listOf(tintColor.copy(alpha = 0.95f), SurfaceElevated.copy(alpha = 0.96f))
-                )
-            )
+                ))
+            }
             .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
     ) {
@@ -721,9 +731,8 @@ private fun MiniPlayerBar(
 @Composable
 private fun MiniProgressHairline(positionMsFlow: StateFlow<Long>, durationMs: Long) {
     val posMs by positionMsFlow.collectAsState()
-    val progress = if (durationMs > 0L) (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     LinearProgressIndicator(
-        progress = { progress },
+        progress = { if (durationMs > 0L) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f },
         color = AccentMint,
         trackColor = Color.White.copy(alpha = 0.10f),
         modifier = Modifier.fillMaxWidth().height(2.5.dp)
@@ -758,7 +767,7 @@ private fun NowPlayingScreen(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "artScale"
     )
-    var swipeOffset by remember { mutableFloatStateOf(0f) }
+    var swipeOffset by remember(track.contentUri, state.isLoading) { mutableFloatStateOf(0f) }
 
     Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
         // Hardware-accelerated blurred full-bleed artwork backdrop (Apple Music / Symfonium style)
@@ -778,15 +787,15 @@ private fun NowPlayingScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
+                .drawBehind {
+                    drawRect(Brush.verticalGradient(
                         colors = listOf(
                             topAmbient.copy(alpha = 0.65f),
                             ObsidianBg.copy(alpha = 0.72f),
                             Color(0xFF06080B).copy(alpha = 0.94f)
                         )
-                    )
-                )
+                    ))
+                }
         )
 
         Column(
@@ -836,19 +845,51 @@ private fun NowPlayingScreen(
                 modifier = Modifier
                     .fillMaxWidth(0.86f)
                     .aspectRatio(1f)
-                    .scale(artScale)
+                    .pointerInput(track.contentUri, state.isLoading) {
+                        if (state.isLoading) return@pointerInput
+                        coroutineScope {
+                            val velocity = VelocityTracker()
+                            var settle: Job? = null
+                            var distance = 0f
+                            fun recenter() {
+                                settle = launch {
+                                    animate(swipeOffset, 0f, animationSpec = spring(
+                                        dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow
+                                    )) { value, _ -> swipeOffset = value }
+                                }
+                            }
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    settle?.cancel()
+                                    velocity.resetTracking()
+                                    distance = 0f
+                                },
+                                onDragCancel = { recenter() },
+                                onDragEnd = {
+                                    val speed = velocity.calculateVelocity().x
+                                    val flick = abs(speed) >= 800.dp.toPx() &&
+                                        abs(distance) >= 16.dp.toPx() && speed * distance > 0f
+                                    if (abs(distance) >= size.width * 0.22f || flick) {
+                                        if (distance < 0f) onNext() else onPrevious()
+                                    }
+                                    recenter()
+                                },
+                                onHorizontalDrag = { change, dx ->
+                                    velocity.addPosition(change.uptimeMillis, change.position)
+                                    distance += dx
+                                    val limit = size.width * 0.5f
+                                    swipeOffset = (swipeOffset + dx).coerceIn(-limit, limit)
+                                }
+                            )
+                        }
+                    }
+                    .graphicsLayer {
+                        translationX = swipeOffset
+                        scaleX = artScale
+                        scaleY = artScale
+                    }
                     .clip(RoundedCornerShape(26.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp))
-                    .pointerInput(track.id) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                if (swipeOffset < -120f) onNext()
-                                else if (swipeOffset > 120f) onPrevious()
-                                swipeOffset = 0f
-                            },
-                            onHorizontalDrag = { _, dragAmount -> swipeOffset += dragAmount }
-                        )
-                    },
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (bmp != null) {
@@ -929,13 +970,15 @@ private fun NowPlayingScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Isolated 120Hz Interactive Waveform Seekbar (Symfonium / SoundCloud style!)
-            WaveformSeekSection(
-                peaks = state.waveformPeaks,
-                positionMsFlow = positionMsFlow,
-                durationMs = state.durationMs,
-                onSeekCommit = onSeekCommit
-            )
+            key(track.contentUri, state.isLoading) {
+                WaveformSeekSection(
+                    peaks = state.waveformPeaks,
+                    positionMsFlow = positionMsFlow,
+                    durationMs = state.durationMs,
+                    onSeekCommit = onSeekCommit,
+                    enabled = !state.isLoading && state.durationMs > 0
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1037,15 +1080,18 @@ private fun WaveformSeekSection(
     peaks: List<Float>,
     positionMsFlow: StateFlow<Long>,
     durationMs: Long,
-    onSeekCommit: (Float) -> Unit
+    onSeekCommit: (Float) -> Unit,
+    enabled: Boolean
 ) {
     val livePosMs by positionMsFlow.collectAsState()
-    val liveFraction = if (durationMs > 0L) (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-
-    var isDragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(liveFraction) }
-    val displayFraction = if (isDragging) dragFraction else liveFraction
-    val displayMs = if (isDragging) (dragFraction * durationMs).toLong() else livePosMs
+    var isDragging by remember(durationMs) { mutableStateOf(false) }
+    var dragFraction by remember(durationMs) { mutableFloatStateOf(0f) }
+    val displaySeconds by remember(durationMs, positionMsFlow) {
+        derivedStateOf {
+            val ms = if (isDragging) (dragFraction * durationMs).toLong() else livePosMs
+            ms / 1000L
+        }
+    }
 
     val fallbackBars = remember {
         List(72) { idx ->
@@ -1060,14 +1106,16 @@ private fun WaveformSeekSection(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
-                .pointerInput(durationMs) {
+                .height(48.dp)
+                .pointerInput(durationMs, enabled) {
+                    if (!enabled) return@pointerInput
                     detectTapGestures { offset ->
                         val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                         onSeekCommit(frac)
                     }
                 }
-                .pointerInput(durationMs) {
+                .pointerInput(durationMs, enabled) {
+                    if (!enabled) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
                             isDragging = true
@@ -1084,6 +1132,11 @@ private fun WaveformSeekSection(
                     )
                 }
         ) {
+            val displayFraction = when {
+                isDragging -> dragFraction
+                durationMs > 0L -> (livePosMs.toFloat() / durationMs).coerceIn(0f, 1f)
+                else -> 0f
+            }
             val count = bars.size
             val slotW = size.width / count.toFloat()
             val barW = (slotW * 0.56f).coerceAtLeast(2.dp.toPx())
@@ -1104,10 +1157,14 @@ private fun WaveformSeekSection(
                     cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
                 )
             }
+            if (isDragging) {
+                val x = displayFraction * size.width
+                drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+            }
         }
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatTimeMs(displayMs), color = TextPrimary.copy(alpha = 0.72f), fontSize = 12.sp)
+            Text(formatTimeMs(displaySeconds * 1000L), color = TextPrimary.copy(alpha = 0.72f), fontSize = 12.sp)
             Text(formatTimeMs(durationMs), color = TextPrimary.copy(alpha = 0.72f), fontSize = 12.sp)
         }
     }
@@ -1536,9 +1593,20 @@ private fun LyricsSheetContent(
     val posMs by positionMsFlow.collectAsState()
     val listState = rememberLazyListState()
 
-    val activeIndex = remember(lyrics.lines, posMs) {
-        if (lyrics.lines.isEmpty() || lyrics.lines.first().timeMs < 0L) -1
-        else lyrics.lines.indexOfLast { it.timeMs <= posMs }
+    val activeIndex by remember(lyrics.lines, positionMsFlow) {
+        derivedStateOf {
+            val lines = lyrics.lines
+            if (lines.isEmpty() || lines.first().timeMs < 0L) return@derivedStateOf -1
+            val now = posMs
+            // Upper bound also handles multiple lines with the same timestamp.
+            var low = 0
+            var high = lines.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (lines[mid].timeMs <= now) low = mid + 1 else high = mid
+            }
+            low - 1
+        }
     }
 
     LaunchedEffect(activeIndex) {

@@ -266,9 +266,14 @@ void testStreamingAndWaveformAndAiStaging() {
         mockOut[3 * 2 * kChunk + kChunk + i] = 0.25f;
     }
     expect(engine.accumulateAiChunkPlanar(0, kChunk, 1024, mockOut.data()), "accumulateAiChunkPlanar must succeed");
+    expect(!engine.finalizeAiStems({}, {}).ok, "partial AI output must not enter cache");
+    expect(!engine.accumulateAiChunkPlanar(kChunk, kChunk, 1024, mockOut.data()), "reject missing overlap");
+    std::fill(mockOut.begin() + 6 * kChunk, mockOut.end(), 0.75f);
     expect(engine.accumulateAiChunkPlanar(kChunk - 1024, kChunk, 1024, mockOut.data()), "overlap accumulate must succeed");
     expect(engine.accumulateAiChunkPlanar(2 * (kChunk - 1024), kChunk, 1024, mockOut.data()), "tail accumulate must succeed");
 
+    expect(!engine.accumulateAiChunkPlanar(3 * (kChunk - 1024), kChunk, 1024, mockOut.data()),
+           "reject redundant tail");
     const auto aiCache = std::filesystem::temp_directory_path() / "overdose_test_ai_cache";
     std::error_code ec;
     std::filesystem::remove_all(aiCache, ec);
@@ -281,7 +286,27 @@ void testStreamingAndWaveformAndAiStaging() {
     expect(engine.render(out.data(), 512) == 512, "Render finalized AI vocals stem");
     expect(near(out[400 * 2], 0.25f, 0.02f), "Finalized ONNX index 3 must map to Vocals stem (0.25)");
 
+    // Check at the native output rate, after the 6 ms fade.
+    engine.seekFrame(static_cast<std::size_t>((kChunk - 1024 + 512) * engine.outputSampleRate() / 44100) - 400);
+    expect(engine.render(out.data(), 512) == 512, "render overlap");
+    expect(near(out[800], 0.5f, 0.003f) && near(out[801], 0.5f, 0.003f), "linear stereo crossfade");
+    engine.seekFrame(engine.totalFrames() - 512);
+    expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.75f, 0.01f), "tail stays at unity");
     expect(engine.loadCachedAiStems(aiCache, "unit_ai_01").ok, "loadCachedAiStems must succeed");
+
+    expect(engine.prepareAiMix44100(tempWav, aiFrames).ok, "reopen short track");
+    std::vector<float> single(8 * aiFrames, 0.05f);
+    expect(engine.accumulateAiChunkPlanar(0, aiFrames, aiFrames / 4, single.data()),
+           "one full model window");
+    expect(engine.finalizeAiStems({}, {}).ok, "no extra chunk needed at exact window length");
+    engine.setPlaybackSpeed(1.25f);
+    engine.setPreservePitch(false);
+    engine.stemMixer().applyPreset(overdose::StemPreset::Original);
+    engine.seekFrame(0);
+    engine.play();
+    expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.2f, 0.002f), "all stems at 1.25x");
+    engine.stemMixer().applyPreset(overdose::StemPreset::Acapella);
+    expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.05f, 0.002f), "solo updates next block");
 
     std::filesystem::remove_all(aiCache, ec);
     std::filesystem::remove(tempWav, ec);

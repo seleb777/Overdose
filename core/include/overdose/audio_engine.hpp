@@ -46,6 +46,7 @@ public:
     /// Writes planar [2, chunkFrames] (L then R, zero-padded at tail) for ONNX "mix" tensor.
     bool readAiChunkPlanar(std::size_t startFrame, std::size_t chunkFrames, float* outPlanar) const noexcept;
     /// Accumulates ONNX output [4, 2, chunkFrames] (0=Drums,1=Bass,2=Other,3=Vocals) with linear overlap-add fade.
+    /// Submit windows in order, starting at zero, with stride chunkFrames - overlapFrames.
     bool accumulateAiChunkPlanar(
         std::size_t startFrame,
         std::size_t chunkFrames,
@@ -100,7 +101,7 @@ private:
     std::size_t ringReadFrames(float* dst, std::size_t frames) noexcept;
     void fillStreamWorkWindow(std::size_t neededFrames) noexcept;
 
-    void sampleFrameLocked(bool useStems, double framePos, std::size_t maxFrames, float* outFrame) const noexcept;
+    void sampleFrameLocked(const float* gains, double framePos, std::size_t maxFrames, float* outFrame) const noexcept;
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 
     static constexpr std::size_t kRingCapacityFrames = 131072; // ~2.73s @ 48 kHz (1 MB stereo float32)
@@ -140,7 +141,7 @@ private:
     std::size_t aiTotalFrames_ = 0;
     std::vector<float> aiMix44100_; // Interleaved stereo @ 44.1 kHz
     std::array<std::vector<float>, kStemCount> aiAccum_;
-    std::vector<float> aiWeights_;
+    std::size_t aiCoveredFrames_ = 0;
 
     Resampler resampler_;
     StemMixer stemMixer_;

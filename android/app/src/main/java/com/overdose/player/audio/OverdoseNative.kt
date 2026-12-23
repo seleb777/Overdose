@@ -1,5 +1,7 @@
 package com.overdose.player.audio
 
+import java.nio.FloatBuffer
+
 class OverdoseNative(sampleRate: Int = 48000) {
     private var handle: Long = nativeCreate(sampleRate)
 
@@ -25,10 +27,10 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun prepareAiMix(path: String): Long =
         withSession(0L) { nativePrepareAiMix(it, path) }
 
-    fun readAiChunkPlanar(startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean =
+    fun readAiChunkPlanar(startFrame: Long, chunkFrames: Int, outPlanar: FloatBuffer): Boolean =
         withSession(false) { nativeReadAiChunkPlanar(it, startFrame, chunkFrames, outPlanar) }
 
-    fun accumulateAiChunkPlanar(startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatArray): Boolean =
+    fun accumulateAiChunkPlanar(startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatBuffer): Boolean =
         withSession(false) { nativeAccumulateAiChunkPlanar(it, startFrame, chunkFrames, overlapFrames, stemsPlanar) }
 
     fun finalizeAiStems(cacheDir: String, trackKey: String): Boolean =
@@ -162,8 +164,8 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray
     private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
     private external fun nativePrepareAiMix(handle: Long, path: String): Long
-    private external fun nativeReadAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean
-    private external fun nativeAccumulateAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatArray): Boolean
+    private external fun nativeReadAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, outPlanar: FloatBuffer): Boolean
+    private external fun nativeAccumulateAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, overlapFrames: Int, stemsPlanar: FloatBuffer): Boolean
     private external fun nativeFinalizeAiStems(handle: Long, cacheDir: String, trackKey: String): Boolean
     private external fun nativeLoadCachedAiStems(handle: Long, cacheDir: String, trackKey: String): Boolean
     private external fun nativeReleaseAiStaging(handle: Long)
