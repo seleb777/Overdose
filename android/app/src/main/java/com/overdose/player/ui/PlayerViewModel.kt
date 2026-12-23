@@ -51,6 +51,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val waveforms = android.util.LruCache<String, List<Float>>(128)
     private var stemSeparationJob: Job? = null
     private var modelDownloadJob: Job? = null
+    private var loadedStemKey: String? = null
     private var activeReadablePath: String? = null
 
     private val aiPreferences = application.getSharedPreferences("ai_separation", Context.MODE_PRIVATE)
@@ -176,7 +177,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         loadSelection(track, chosen)
     }
 
-    private fun loadSelection(track: LocalTrack, chosen: List<LocalTrack>) {
+    private fun loadSelection(track: LocalTrack, chosen: List<LocalTrack>, index: Int = -1) {
+        requestedIndex = index
         val request = ++selection
         trackLoadJob?.cancel()
         prefetchJob?.cancel()
@@ -184,6 +186,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         stemSeparationJob?.cancel()
         lyricsJob?.cancel()
         native.pause()
+        loadedStemKey = null
         activeReadablePath = null
         _uiState.update {
             it.copy(isLoading = true, isPlaying = false, isSeparatingStems = false, statusMessage = null)
@@ -323,22 +326,37 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(preservePitch = next) }
     }
 
-    fun playNext() {
+    private var requestedIndex = -1
+
+    private fun skip(delta: Int) {
         val list = queue
-        val current = _uiState.value.currentTrack ?: return
-        val idx = list.indexOfFirst { it.id == current.id }
-        if (idx >= 0 && list.isNotEmpty()) {
-            loadSelection(list[(idx + 1) % list.size], list)
-        }
+        if (list.isEmpty()) return
+        val current = _uiState.value
+        val idx = if (current.isLoading && requestedIndex in list.indices) requestedIndex
+            else list.indexOfFirst { it.contentUri == current.currentTrack?.contentUri }
+        if (idx < 0) return
+        val next = (idx + delta + list.size) % list.size
+        loadSelection(list[next], list, next)
     }
 
-    fun playPrevious() {
-        val list = queue
-        val current = _uiState.value.currentTrack ?: return
-        val idx = list.indexOfFirst { it.id == current.id }
-        if (idx >= 0 && list.isNotEmpty()) {
-            loadSelection(list[(idx - 1 + list.size) % list.size], list)
+    fun playNext() = skip(1)
+    fun playPrevious() = skip(-1)
+
+    suspend fun outputMetrics(): Pair<IntArray, String>? = withContext(Dispatchers.IO) {
+        val values = native.outputMetrics() ?: return@withContext null
+        if (values[0] <= 0) return@withContext null
+        val route = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.id == values[4] }
+        val name = when (route?.type) {
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+            android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Динамик"
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Проводные наушники"
+            android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> "USB Audio"
+            else -> route?.productName?.toString() ?: "Системный маршрут"
         }
+        values to name
     }
 
     fun toggleExclusiveMode() {
@@ -505,6 +523,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     measureCache()
                     ensureActive()
                     if (ok) {
+                        loadedStemKey = null
                         _uiState.update {
                             it.copy(
                                 isSeparatingStems = false,
@@ -540,6 +559,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                val aiKey = "${trackKey}_aligned_$overlap"
+                if (settings.useStemCache && loadedStemKey == aiKey && settings.stemsReady) {
+                    ensureActive()
+                    native.setStemModeActive(true)
+                    _uiState.update { it.copy(
+                        isSeparatingStems = false, isStemModeActive = true, loadedStemLabel = label,
+                        separationProgress = 1f, separationStage = "Из памяти · $label"
+                    ) }
+                    return@launch
+                }
                 var fromCache = false
                 val res = AiStemEngine.separateWithHtDemucs(
                     context = getApplication(),
@@ -547,7 +576,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     trackPath = path,
                     cacheDir = cacheDir,
                     // Equivalent presets share audio. Thread count only affects scheduling.
-                    trackKey = "${trackKey}_aligned_$overlap",
+                    trackKey = aiKey,
                     overlapPercent = overlap,
                     threads = threads
                 ) { frac, stage ->
@@ -560,6 +589,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 ensureActive()
                 measureCache()
                 res.onSuccess {
+                    loadedStemKey = aiKey
                     _uiState.update {
                         it.copy(
                             isSeparatingStems = false,

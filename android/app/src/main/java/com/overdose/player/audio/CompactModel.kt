@@ -26,29 +26,22 @@ internal object CompactModel {
         val digest = MessageDigest.getInstance("SHA-256")
         RandomAccessFile(source, "r").use { input ->
             val bytes = ByteArray(256 * 1024)
-            while (true) {
-                checkActive()
-                val n = input.read(bytes)
-                if (n < 0) break
-                digest.update(bytes, 0, n)
-            }
-            check(digest.digest().contentEquals(hex(SOURCE_HASH))) {
-                "Файл HTDemucs повреждён. Удали модель и скачай заново."
-            }
+            val original = MessageDigest.getInstance("SHA-256")
             DigestOutputStream(target.outputStream().buffered(), digest).use { output ->
-                fun copy(start: Long, end: Long) {
-                    input.seek(start)
+                fun transfer(end: Long, keep: Boolean) {
                     while (input.filePointer < end) {
                         checkActive()
                         val size = minOf(bytes.size.toLong(), end - input.filePointer).toInt()
                         input.readFully(bytes, 0, size)
-                        output.write(bytes, 0, size)
+                        original.update(bytes, 0, size)
+                        if (keep) output.write(bytes, 0, size)
                     }
                 }
                 // GraphProto length (varint) and Constant node up to TensorProto.raw_data.
-                copy(0, 19)
+                transfer(19, true)
+                transfer(23, false)
                 output.write(hex("adf39149"))
-                copy(23, START)
+                transfer(START, true)
                 output.write(hex("0ac3e054121b2f7265616c5f69737466742f436173745f315f6f75747075745f30" +
                     "2208436f6e7374616e742a98e0540a0576616c75652a8ae0540880981510014a80e054"))
                 val window = DoubleArray(4096)
@@ -63,7 +56,12 @@ internal object CompactModel {
                 for (i in 2048 until sum.size - 2048) data.putFloat(sum[i].toFloat())
                 output.write(data.array())
                 output.write(hex("a00104"))
-                copy(END, input.length())
+                input.seek(START)
+                transfer(END, false)
+                transfer(input.length(), true)
+                check(original.digest().contentEquals(hex(SOURCE_HASH))) {
+                    "Файл HTDemucs повреждён. Удали модель и скачай заново."
+                }
             }
             check(digest.digest().contentEquals(hex(RESULT_HASH))) { "Ошибка подготовки HTDemucs" }
         }

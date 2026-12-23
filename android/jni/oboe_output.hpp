@@ -5,6 +5,7 @@
 
 #include <oboe/Oboe.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,8 @@ public:
     [[nodiscard]] bool isRunning() const noexcept override;
     [[nodiscard]] std::uint32_t activeSampleRate() const noexcept override;
     [[nodiscard]] std::string activeDeviceName() const override;
+
+    std::array<int32_t, 7> metrics() const;
 
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,

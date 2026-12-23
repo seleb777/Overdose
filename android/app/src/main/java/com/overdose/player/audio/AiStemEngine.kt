@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileOutputStream
@@ -108,6 +109,33 @@ object AiStemEngine {
         ByteBuffer.allocateDirect(channels * N_SAMPLES * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
 
+    // ORT runs synchronously on the separation dispatcher. A track change
+    // terminates the current run between operators instead of waiting for a full
+    // 7.8-second window. Serialize termination with destruction of RunOptions.
+    private suspend fun runWindow(
+        session: OrtSession,
+        inputs: Map<String, OnnxTensor>,
+        outputs: Map<String, OnnxTensor>
+    ): Unit = suspendCancellableCoroutine { continuation ->
+        val options = OrtSession.RunOptions()
+        val lock = Any()
+        var active = true
+        continuation.invokeOnCancellation {
+            synchronized(lock) {
+                if (active) runCatching { options.setTerminate(true) }
+            }
+        }
+        val result = runCatching {
+            if (continuation.isActive) session.run(inputs, emptySet(), outputs, options).close()
+            Unit
+        }
+        synchronized(lock) {
+            active = false
+            options.close()
+        }
+        continuation.resumeWith(result)
+    }
+
     suspend fun separateWithHtDemucs(
         context: Context,
         native: OverdoseNative,
@@ -178,7 +206,7 @@ object AiStemEngine {
                             check(native.readAiChunkPlanar(start, N_SAMPLES, input)) {
                                 "Не удалось прочитать фрагмент HTDemucs"
                             }
-                            session.run(inputs, outputs).close()
+                            runWindow(session, inputs, outputs)
                             currentCoroutineContext().ensureActive()
                             check(native.accumulateAiChunkPlanar(start, N_SAMPLES, plan.overlap(index), output)) {
                                 "Ошибка сборки AI-фрагмента ${index + 1}"

@@ -100,6 +100,9 @@ class OverdoseNative(sampleRate: Int = 48000) {
 
     fun hasNeonSimd(): Boolean = nativeHasNeonSimd()
 
+    fun outputMetrics(): IntArray? = withSession<IntArray?>(null) { nativeOutputMetrics(it) }
+    private external fun nativeOutputMetrics(handle: Long): IntArray?
+
     fun outputDeviceName(): String =
         withSession("Oboe") { nativeGetOutputDeviceName(it) }
 

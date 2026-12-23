@@ -339,6 +339,44 @@ std::size_t drain(overdose::AudioEngine& engine) {
     return total;
 }
 
+void testRepeatedTrackSwitch() {
+    using namespace overdose;
+    const auto a = std::filesystem::temp_directory_path() / "overdose_switch_a.wav";
+    const auto b = std::filesystem::temp_directory_path() / "overdose_switch_b.wav";
+    expect(AudioDecoder::writeWavFile(a, makeConstantBuffer(48000, 48000, 0.25f)).ok &&
+           AudioDecoder::writeWavFile(b, makeConstantBuffer(48000, 12000, -0.25f)).ok,
+           "write alternating tracks");
+    {
+        AudioEngine engine(48000);
+        StemPack stems;
+        stems.ready = true;
+        stems.format = {48000, 2, 32};
+        for (auto& stem : stems.stems) stem = makeConstantBuffer(48000, 4096, -0.05f);
+        expect(engine.loadStemPack(std::move(stems)).ok && engine.isStemModeActive(), "start with stems");
+        float block[1024];
+        for (int i = 0; i < 32; ++i) {
+            const float sign = i % 2 ? -1.0f : 1.0f;
+            engine.pause();
+            expect(engine.loadTrack(i % 2 ? b : a).ok, "switch with unread audio buffered");
+            expect(!engine.isStemModeActive(), "switching tracks must retire the previous stems");
+            expect(engine.cursorFrame() == 0 && engine.totalFrames() == (i % 2 ? 12000u : 48000u),
+                   "new track position and duration");
+            engine.play();
+            expect(engine.render(block, 512) == 512, "first block after switch");
+            for (float sample : block) {
+                expect(sample * sign >= 0.0f, "previous track leaked through reused storage");
+            }
+            expect(near(block[1023], sign * 0.25f), "new track reaches unity after fade");
+            engine.pause();
+            engine.play();
+            expect(engine.render(block, 512) == 512 && engine.cursorFrame() == 1024 &&
+                   near(block[1023], sign * 0.25f), "pause and resume on new track");
+        }
+    }
+    std::filesystem::remove(a);
+    std::filesystem::remove(b);
+}
+
 void testStreamBoundaries() {
     using namespace overdose;
     const auto path = std::filesystem::temp_directory_path() / "overdose_stream_edges.wav";
@@ -422,6 +460,7 @@ void testStudioUnityGain() {
 } // namespace
 
 int main() {
+    testRepeatedTrackSwitch();
     testStreamBoundaries();
     testStudioUnityGain();
     testWavAndMiniaudioDecodeRoundTrip();

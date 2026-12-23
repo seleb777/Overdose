@@ -23,7 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun SwipeDownPlayer(onDismiss: () -> Unit, content: @Composable (() -> Unit) -> Unit) {
+internal fun SwipeDownPlayer(onDismiss: () -> Unit, reveal: androidx.compose.runtime.MutableState<Boolean>, content: @Composable (() -> Unit) -> Unit) {
     val scope = rememberCoroutineScope()
     val dismiss by rememberUpdatedState(onDismiss)
     var fraction by remember { mutableFloatStateOf(0f) }
@@ -33,6 +33,7 @@ internal fun SwipeDownPlayer(onDismiss: () -> Unit, content: @Composable (() -> 
     fun settle(close: Boolean, speed: Float = 0f) {
         if (closing) return
         closing = close
+        reveal.value = true
         motion?.cancel()
         motion = scope.launch {
             animate(
@@ -41,6 +42,7 @@ internal fun SwipeDownPlayer(onDismiss: () -> Unit, content: @Composable (() -> 
                 initialVelocity = speed.coerceIn(-4f, 4f),
                 animationSpec = spring(dampingRatio = 1f, stiffness = 420f, visibilityThreshold = 0.001f)
             ) { value, _ -> fraction = value.coerceIn(0f, 1f) }
+            reveal.value = false
             if (close) dismiss()
         }
     }
@@ -53,6 +55,7 @@ internal fun SwipeDownPlayer(onDismiss: () -> Unit, content: @Composable (() -> 
         detectVerticalDragGestures(
             onDragStart = {
                 if (!closing) motion?.cancel()
+                reveal.value = true
                 tracker.resetTracking()
             },
             onVerticalDrag = { change, delta ->

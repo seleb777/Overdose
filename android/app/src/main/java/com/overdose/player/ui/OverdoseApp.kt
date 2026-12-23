@@ -9,6 +9,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import kotlinx.coroutines.Job
@@ -156,6 +157,7 @@ fun OverdoseApp(
     val state by viewModel.uiState.collectAsState()
     var showNowPlaying by remember { mutableStateOf(false) }
     val expanded = showNowPlaying && state.currentTrack != null
+    val reveal = remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     LaunchedEffect(expanded) {
         if (expanded) focusManager.clearFocus()
@@ -171,7 +173,9 @@ fun OverdoseApp(
             .background(ObsidianBg)
     ) {
         // Keep the library at its scroll position as the player slides away.
-        Box(if (expanded) Modifier.clearAndSetSemantics {} else Modifier) {
+        Box(if (expanded) Modifier.clearAndSetSemantics {}.drawWithContent {
+            if (reveal.value) drawContent()
+        } else Modifier) {
             LibraryScreen(
                 state = state,
                 positionMsFlow = viewModel.positionMs,
@@ -192,7 +196,7 @@ fun OverdoseApp(
         }
 
         if (expanded) {
-            SwipeDownPlayer(onDismiss = { showNowPlaying = false }) { collapse ->
+            SwipeDownPlayer(onDismiss = { showNowPlaying = false }, reveal = reveal) { collapse ->
                 NowPlayingScreen(
                     state = state,
                     positionMsFlow = viewModel.positionMs,
@@ -222,6 +226,7 @@ fun OverdoseApp(
                 contentColor = TextPrimary
             ) {
                 SignalPathSheetContent(
+                    viewModel = viewModel,
                     state = state,
                     onToggleExclusive = { viewModel.toggleExclusiveMode() }
                 )
@@ -1191,9 +1196,17 @@ private fun WaveformSeekSection(
 
 @Composable
 private fun SignalPathSheetContent(
+    viewModel: PlayerViewModel,
     state: PlayerUiState,
     onToggleExclusive: () -> Unit
 ) {
+    var metrics by remember { mutableStateOf<Pair<IntArray, String>?>(null) }
+    LaunchedEffect(viewModel, state.exclusiveMode) {
+        while (true) {
+            metrics = viewModel.outputMetrics()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
     val srcKhz = if (state.sourceSampleRate > 0) "${formatKhzCompact(state.sourceSampleRate)} кГц" else "—"
     val outKhz = "${formatKhzCompact(state.outputSampleRate)} кГц"
     val fmt = state.currentTrack?.formatTag ?: "PCM"
@@ -1202,6 +1215,7 @@ private fun SignalPathSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
+            .verticalScroll(rememberScrollState())
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1213,7 +1227,20 @@ private fun SignalPathSheetContent(
         SignalStepRow("1. Декодер", "$fmt · $srcKhz (miniaudio · stereo float32)")
         SignalStepRow("2. Ресэмплер", resamplerLabel(state) + " → " + outKhz)
         SignalStepRow("3. SIMD-ускорение", if (state.hasNeonSimd) "Сборка ARM64 · NEON" else "Scalar fallback")
-        SignalStepRow("4. Вывод", "${state.outputDeviceName} · 32-bit float LowLatency")
+        val monitor = metrics
+        if (monitor != null) {
+            val (m, route) = monitor
+            val mode = if (m[5] == 1) "Exclusive" else "Shared"
+            val latency = if (m[6] == 1) " · LowLatency" else ""
+            SignalStepRow("4. AAudio", "$mode$latency · ${m[0]} Гц")
+            SignalStepRow("Маршрут", route)
+            val ms = String.format(Locale.US, "%.1f", 1000.0 * m[1] / m[0])
+            SignalStepRow("Буфер", "${m[1]} кадров · $ms мс")
+            SignalStepRow("Порция аудио", "${m[2]} кадров")
+            SignalStepRow("Срывы потока", m[3].takeIf { it >= 0 }?.toString() ?: "Нет данных")
+            Text("Время буфера не включает задержку Bluetooth. Счётчик срывов относится к текущему потоку.",
+                color = TextSecondary, fontSize = 11.sp)
+        } else SignalStepRow("4. AAudio", "Нет данных")
 
         Spacer(modifier = Modifier.height(4.dp))
 

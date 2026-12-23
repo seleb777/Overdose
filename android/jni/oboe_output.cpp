@@ -35,6 +35,14 @@ Result OboeAudioOutput::openStreamLocked() {
         return Result::failure(std::string("Oboe openStream failed: ") + oboe::convertToText(openRes));
     }
 
+    // Give the shared music stream one extra burst of scheduling headroom.
+    // Leave exclusive output and larger device defaults alone.
+    const auto burst = stream_->getFramesPerBurst();
+    if (stream_->getSharingMode() == oboe::SharingMode::Shared && burst > 0 &&
+        stream_->getBufferSizeInFrames() < 3 * burst &&
+        stream_->getBufferCapacityInFrames() >= 3 * burst) {
+        (void)stream_->setBufferSizeInFrames(3 * burst);
+    }
     const oboe::Result startRes = stream_->requestStart();
     if (startRes != oboe::Result::OK) {
         stream_->close();
@@ -107,6 +115,17 @@ std::string OboeAudioOutput::activeDeviceName() const {
     }
     const bool exclusive = (stream_->getSharingMode() == oboe::SharingMode::Exclusive);
     return exclusive ? "Oboe Excl" : "Oboe AAudio";
+}
+
+std::array<int32_t, 7> OboeAudioOutput::metrics() const {
+    // Read from the control thread, never allocate or query the OS on the audio callback.
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    if (!stream_ || !running_.load()) return {};
+    const auto xruns = stream_->getXRunCount();
+    return {stream_->getSampleRate(), stream_->getBufferSizeInFrames(),
+            stream_->getFramesPerBurst(), xruns ? xruns.value() : -1,
+            stream_->getDeviceId(), stream_->getSharingMode() == oboe::SharingMode::Exclusive,
+            stream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency};
 }
 
 oboe::DataCallbackResult OboeAudioOutput::onAudioReady(

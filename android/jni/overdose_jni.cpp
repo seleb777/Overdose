@@ -362,6 +362,16 @@ Java_com_overdose_player_audio_OverdoseNative_nativeHasNeonSimd(JNIEnv*, jobject
 #endif
 }
 
+JNIEXPORT jintArray JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeOutputMetrics(JNIEnv* env, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    if (!session) return nullptr;
+    const auto values = session->output.metrics();
+    auto result = env->NewIntArray(values.size());
+    if (result) env->SetIntArrayRegion(result, 0, values.size(), values.data());
+    return result;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputDeviceName(JNIEnv* env, jobject, jlong handle) {
     auto* session = fromHandle(handle);

@@ -409,19 +409,21 @@ Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
         ? static_cast<std::size_t>(std::llround(static_cast<double>(srcLengthFrames) * targetRate / nativeRate))
         : 0u;
 
+    // Retire the previous track outside the callback lock.
+    StemPack retiredStems;
+    AudioBuffer retiredTrack;
     {
         std::lock_guard<std::mutex> lock(dataMutex_);
         loadedTrackPath_ = filePath;
-        trackBuffer_ = {};
-        stemPack_ = {};
+        std::swap(retiredTrack, trackBuffer_);
+        std::swap(retiredStems, stemPack_);
         stemModeActive_.store(false, std::memory_order_release);
         sourceSampleRate_.store(nativeRate, std::memory_order_release);
         ended_ = false;
         streamTotalFrames_.store(estOutFrames, std::memory_order_release);
 
         ringChannels_ = channels;
-        ringBuffer_.assign(kRingCapacityFrames * channels, 0.0f);
-        workWindow_.assign(kWorkWindowFrames * channels, 0.0f);
+        // The stereo storage is fixed at construction. Only published frames are readable.
         workValidFrames_ = 0;
         workCursor_ = 0.0;
         ringClear();
@@ -628,7 +630,9 @@ Result AudioEngine::prepareAiMix44100(const std::filesystem::path& path, std::si
     }
 
     for (auto& buf : aiAccum_) {
-        buf.assign(frames * 2, 0.0f);
+        // Reserve once, commit pages only as the model produces each window.
+        buf.clear();
+        buf.reserve(frames * 2);
     }
     aiCoveredFrames_ = 0;
 
@@ -696,7 +700,9 @@ bool AudioEngine::accumulateAiChunkPlanar(
     for (std::size_t s = 0; s < kStemCount; ++s) {
         const float* left = stemsPlanar + s * 2 * chunkFrames;
         const float* right = left + chunkFrames;
-        float* dst = aiAccum_[kOnnxToOverdose[s]].data() + startFrame * 2;
+        auto& accumulated = aiAccum_[kOnnxToOverdose[s]];
+        accumulated.resize((startFrame + copyFrames) * 2);
+        float* dst = accumulated.data() + startFrame * 2;
         for (std::size_t i = 0; i < blend; ++i) {
             // Smoothstep reduces the contribution of the unreliable window edges.
             const float t = static_cast<float>(i + 1) * step;
