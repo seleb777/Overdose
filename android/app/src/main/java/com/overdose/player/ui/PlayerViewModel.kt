@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.overdose.player.audio.AlbumArtLoader
 import com.overdose.player.audio.AiStemEngine
 import com.overdose.player.audio.LocalTrack
 import com.overdose.player.audio.LyricsRepository
@@ -46,6 +47,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var lyricsJob: Job? = null
     private var trackLoadJob: Job? = null
     private var waveformJob: Job? = null
+    private var prefetchJob: Job? = null
+    private val waveforms = android.util.LruCache<String, List<Float>>(128)
     private var stemSeparationJob: Job? = null
     private var modelDownloadJob: Job? = null
     private var activeReadablePath: String? = null
@@ -176,6 +179,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun loadSelection(track: LocalTrack, chosen: List<LocalTrack>) {
         val request = ++selection
         trackLoadJob?.cancel()
+        prefetchJob?.cancel()
         waveformJob?.cancel()
         stemSeparationJob?.cancel()
         lyricsJob?.cancel()
@@ -209,6 +213,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     activeReadablePath = path
                     queue = chosen
                     _positionMs.value = 0L
+                    val waveKey = "$path:$duration"
+                    val cachedWave = waveforms.get(waveKey)
                     native.play()
                     _uiState.update {
                         it.copy(
@@ -217,7 +223,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             sourceSampleRate = native.sourceSampleRate(), outputSampleRate = rate,
                             outputDeviceName = device, exclusiveMode = device == "Oboe Excl",
                             isStemModeActive = false, stemsReady = false, loadedStemLabel = "", stems = defaultStems(),
-                            activePreset = StemPresetUi.ORIGINAL, waveformPeaks = emptyList(),
+                            activePreset = StemPresetUi.ORIGINAL, waveformPeaks = cachedWave.orEmpty(),
                             separationProgress = 0f, separationStage = "", lyrics = LyricsState()
                         )
                     }
@@ -229,10 +235,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             _uiState.update { it.copy(lyrics = LyricsState(sourceLabel = local.first, lines = local.second)) }
                         }
                     }
-                    waveformJob = viewModelScope.launch {
+                    prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+                        delay(450L)
+                        val idx = chosen.indexOfFirst { it.contentUri == track.contentUri }
+                        if (idx >= 0 && chosen.size > 1) {
+                            for (offset in listOf(1, -1)) {
+                                ensureActive()
+                                val next = chosen[(idx + offset + chosen.size) % chosen.size]
+                                AlbumArtLoader.load(getApplication(), next, 768)
+                            }
+                        }
+                    }
+                    if (cachedWave == null) waveformJob = viewModelScope.launch {
                         val peaks = withContext(Dispatchers.IO) { native.extractWaveform(path, 72) }
                         if (request == selection && peaks.isNotEmpty()) {
-                            _uiState.update { it.copy(waveformPeaks = peaks.toList()) }
+                            val bars = peaks.toList()
+                            waveforms.put(waveKey, bars)
+                            _uiState.update { it.copy(waveformPeaks = bars) }
                         }
                     }
                 }
@@ -407,13 +426,47 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private val stemCacheDir get() = File(getApplication<Application>().cacheDir, "stems_cache")
+
+    fun setStemCache(enabled: Boolean) {
+        _uiState.update { it.copy(useStemCache = enabled) }
+    }
+
+    private fun measureCache() {
+        val bytes = stemCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        _uiState.update { it.copy(stemCacheBytes = bytes) }
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) { sourceLock.withLock { measureCache() } }
+    }
+
+    fun clearStemCache() {
+        if (_uiState.value.cacheBusy || stemSeparationJob?.isActive == true) return
+        _uiState.update { it.copy(cacheBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sourceLock.withLock {
+                    val dir = stemCacheDir
+                    val cleared = !dir.exists() || dir.deleteRecursively()
+                    measureCache()
+                    _uiState.update {
+                        it.copy(separationStage = if (cleared) "Кэш очищен" else "Часть файлов не удалось удалить")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(cacheBusy = false) }
+            }
+        }
+    }
+
     fun separateCurrentTrack() {
         val track = _uiState.value.currentTrack
         if (track == null || track.id == -99L) {
             _uiState.update { it.copy(statusMessage = "Сначала выбери реальный трек") }
             return
         }
-        if (_uiState.value.isLoading || stemSeparationJob?.isActive == true) return
+        if (_uiState.value.isLoading || _uiState.value.cacheBusy || stemSeparationJob?.isActive == true) return
         val path = activeReadablePath
         if (path == null) {
             _uiState.update { it.copy(statusMessage = "Не удалось прочитать файл для разбивки") }
@@ -436,7 +489,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         stemSeparationJob = viewModelScope.launch(Dispatchers.Default) {
             sourceLock.withLock {
                 ensureActive()
-                val cacheDir = File(getApplication<Application>().cacheDir, "stems_cache").apply { mkdirs() }
+                val cacheDir = if (settings.useStemCache) stemCacheDir.apply { mkdirs() }.absolutePath else ""
                 val file = File(path)
                 val trackKey = "v2_${file.length()}_${file.lastModified()}_t_${track.id}_${track.title.hashCode().toUInt().toString(16)}"
 
@@ -448,7 +501,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             separationStage = "Быстрый DSP..."
                         )
                     }
-                    val ok = native.separateLoadedTrack(0, cacheDir.absolutePath, trackKey)
+                    val ok = native.separateLoadedTrack(0, cacheDir, trackKey)
+                    measureCache()
                     ensureActive()
                     if (ok) {
                         _uiState.update {
@@ -486,28 +540,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                var fromCache = false
                 val res = AiStemEngine.separateWithHtDemucs(
                     context = getApplication(),
                     native = native,
                     trackPath = path,
-                    cacheDir = cacheDir.absolutePath,
+                    cacheDir = cacheDir,
                     // Equivalent presets share audio. Thread count only affects scheduling.
                     trackKey = "${trackKey}_aligned_$overlap",
                     overlapPercent = overlap,
                     threads = threads
                 ) { frac, stage ->
+                    fromCache = stage == "Загружено из AI-кэша"
                     _uiState.update {
                         it.copy(separationProgress = frac, separationStage = stage)
                     }
                 }
 
                 ensureActive()
+                measureCache()
                 res.onSuccess {
                     _uiState.update {
                         it.copy(
                             isSeparatingStems = false,
                             separationProgress = 1f,
-                            separationStage = "Готово ($label)", loadedStemLabel = label,
+                            separationStage = if (fromCache) "Из кэша · $label" else "Готово · $label", loadedStemLabel = label,
                             stemsReady = true, isStemModeActive = true
                         )
                     }

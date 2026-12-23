@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 
 data class ArtworkData(
     val bitmap: Bitmap,
+    val backdrop: Bitmap?,
     val ambientColor: Color
 )
 
@@ -29,7 +30,14 @@ object AlbumArtLoader {
         return withContext(Dispatchers.IO) {
             val bmp = extractBitmap(context, track, targetPx) ?: return@withContext null
             val accent = extractAmbientColor(bmp)
-            val data = ArtworkData(bmp, accent)
+            // Smooth, low-frequency backdrop. Avoid a full-screen RenderEffect blur
+            // and its intermediate GPU surfaces during track changes.
+            val backdrop = if (targetPx >= 768) {
+                val small = Bitmap.createScaledBitmap(bmp, 48, 48, true)
+                Bitmap.createScaledBitmap(small, 8, 8, true).apply { prepareToDraw() }
+            } else null
+            bmp.prepareToDraw()
+            val data = ArtworkData(bmp, backdrop, accent)
             cache.put(track.contentUri to targetPx, data)
             data
         }

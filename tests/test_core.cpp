@@ -295,7 +295,11 @@ void testStreamingAndWaveformAndAiStaging() {
            "quarter overlap follows smoothstep");
     engine.seekFrame(engine.totalFrames() - 512);
     expect(engine.render(out.data(), 512) == 512 && near(out[800], 0.75f, 0.01f), "tail stays at unity");
+    expect(engine.render(out.data(), 512) == 0, "reach end of stem playback");
     expect(engine.loadCachedAiStems(aiCache, "unit_ai_01").ok, "loadCachedAiStems must succeed");
+    engine.play();
+    expect(engine.render(out.data(), 512) == 512 && engine.cursorFrame() == 512,
+           "one Play must rewind after loading cached stems at EOF");
 
     expect(engine.prepareAiMix44100(tempWav, aiFrames).ok, "prepare aligned windows");
     expect(engine.accumulateAiChunkPlanar(0, kChunk, 0, mockOut.data()) &&

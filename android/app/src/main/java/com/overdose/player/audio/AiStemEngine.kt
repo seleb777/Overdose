@@ -28,7 +28,7 @@ object AiStemEngine {
     const val MODEL_FILENAME = "htdemucs_fp16weights.onnx"
     const val MODEL_URL = "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx"
     // SHA-256 from the published StemSplitio FP16 weights file.
-    private const val MODEL_SHA256 = "d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a"
+    private const val MODEL_SHA256 = CompactModel.SOURCE_HASH
     private const val MIN_VALID_BYTES = 100L * 1024L * 1024L // 100 MB sanity threshold
 
     fun modelFile(context: Context): File =
@@ -119,7 +119,7 @@ object AiStemEngine {
         onProgress: (Float, String) -> Unit
     ): Result<Unit> = runCatching {
         // 1. Instant hit if already separated by HTDemucs previously
-        if (native.loadCachedAiStems(cacheDir, trackKey)) {
+        if (cacheDir.isNotEmpty() && native.loadCachedAiStems(cacheDir, trackKey)) {
             onProgress(1f, "Загружено из AI-кэша")
             return@runCatching
         }
@@ -136,27 +136,25 @@ object AiStemEngine {
         }
 
         try {
-            // Also verify pre-existing downloads before handing them to the native runtime.
-            val digest = MessageDigest.getInstance("SHA-256")
-            model.inputStream().use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    digest.update(buffer, 0, n)
-                }
-            }
-            check(digest.digest().joinToString("") { "%02x".format(it) } == MODEL_SHA256) {
-                "Файл HTDemucs повреждён. Удали модель и скачай заново."
-            }
+            val job = currentCoroutineContext()
             val env = OrtEnvironment.getEnvironment()
-            onProgress(0.06f, "Загрузка нейросети HTDemucs...")
-            val session = OrtSession.SessionOptions().use { opts ->
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                opts.setIntraOpNumThreads(threads.coerceIn(1, aiThreadLimit))
-                opts.addConfigEntry("session.intra_op.allow_spinning", "0")
-                env.createSession(model.absolutePath, opts)
+            onProgress(0.06f, "Подготовка HTDemucs…")
+            // Single separation at a time under sourceLock. A killed process leaves
+            // at most one scratch file, overwritten on the next attempt.
+            val scratch = File(context.cacheDir, "htdemucs-compact.tmp")
+            val session = try {
+                CompactModel.write(model, scratch) { job.ensureActive() }
+                job.ensureActive()
+                OrtSession.SessionOptions().use { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setIntraOpNumThreads(threads.coerceIn(1, aiThreadLimit))
+                    opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+                    // Reuse the CPU arena without retaining a second full chunk plan.
+                    opts.setMemoryPatternOptimization(false)
+                    env.createSession(scratch.absolutePath, opts)
+                }
+            } finally {
+                scratch.delete()
             }
 
             session.use {
@@ -190,7 +188,7 @@ object AiStemEngine {
                 }
             }
 
-            onProgress(0.95f, "Сохранение 4 стемов...")
+            onProgress(0.95f, "Подготовка 4 дорожек…")
             currentCoroutineContext().ensureActive()
             if (!native.finalizeAiStems(cacheDir, trackKey)) {
                 error("Не удалось финализировать AI-стемы")

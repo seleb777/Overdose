@@ -61,6 +61,35 @@ ma_result openMiniaudioDecoder(const std::filesystem::path& path, ma_decoder& de
 #endif
 }
 
+// Reads remain available even if an existing cache exceeds the Android quota.
+// Never evict earlier tracks implicitly. sourceLock serializes writers and cleanup.
+bool roomForStems(const std::filesystem::path& dir, const StemPack& pack) {
+#ifdef __ANDROID__
+    std::uintmax_t budget = 1024ull * 1024 * 1024;
+    for (const auto& stem : pack.stems) {
+        const auto bytes = stem.samples.size() * sizeof(float) + 4096;
+        if (bytes > budget) return false;
+        budget -= bytes;
+    }
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(dir, ec), end;
+    while (!ec && it != end) {
+        if (it->is_regular_file(ec)) {
+            const auto bytes = it->file_size(ec);
+            if (ec || bytes > budget) return false;
+            budget -= bytes;
+        }
+        if (ec) return false;
+        it.increment(ec);
+    }
+    return !ec;
+#else
+    (void)dir;
+    (void)pack;
+    return true;
+#endif
+}
+
 std::filesystem::path aiCacheDirFor(const std::filesystem::path& cacheDir, const std::string& trackKey) {
     return cacheDir / (trackKey + "_htdemucs");
 }
@@ -493,8 +522,9 @@ Result AudioEngine::loadStemPack(StemPack pack) {
     if (sourceSampleRate_.load(std::memory_order_acquire) == 0) {
         sourceSampleRate_.store(nativeRate, std::memory_order_release);
     }
-    ended_ = false;
-    stemPack_ = std::move(resampledPack);
+    // Loading stems for an ended track must preserve the next Play rewind.
+    // Swap so old sample storage is released after the render lock is dropped.
+    std::swap(stemPack_, resampledPack);
     stemModeActive_.store(true, std::memory_order_release);
     grainsInitialized_ = false;
     needsFadeIn_.store(true, std::memory_order_release);
@@ -555,7 +585,7 @@ Result AudioEngine::separateLoadedTrack(
         return sepRes;
     }
 
-    if (!cacheDir.empty() && !trackCacheKey.empty()) {
+    if (!cacheDir.empty() && !trackCacheKey.empty() && roomForStems(cacheDir, pack)) {
         (void)separator.saveToCache(trackCacheKey, pack);
     }
 
@@ -702,7 +732,7 @@ Result AudioEngine::finalizeAiStems(const std::filesystem::path& cacheDir, const
     releaseAiStagingBuffers();
 
     // Save normalized 44.1 kHz HTDemucs stems to cache for instant future opens
-    if (!cacheDir.empty() && !trackKey.empty()) {
+    if (!cacheDir.empty() && !trackKey.empty() && roomForStems(cacheDir, pack)) {
         const auto dir = aiCacheDirFor(cacheDir, trackKey);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -807,7 +837,7 @@ void AudioEngine::setStemModeActive(bool enabled) noexcept {
         return;
     }
     stemModeActive_.store(enabled, std::memory_order_release);
-    queueSeekLocked(cursorFrame_.load(std::memory_order_acquire));
+    if (!ended_) queueSeekLocked(cursorFrame_.load(std::memory_order_acquire));
     needsFadeIn_.store(true, std::memory_order_release);
 }
 

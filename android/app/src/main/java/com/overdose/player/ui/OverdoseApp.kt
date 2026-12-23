@@ -68,6 +68,8 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -101,7 +103,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
@@ -234,10 +235,13 @@ fun OverdoseApp(
                 containerColor = SurfaceCard,
                 contentColor = TextPrimary
             ) {
+                LaunchedEffect(Unit) { viewModel.refreshCacheSize() }
                 StemsSheetContent(
                     state = state,
                     onSelectQuality = viewModel::selectStemQuality,
                     onCustomAi = viewModel::setCustomAi,
+                    onCacheEnabled = viewModel::setStemCache,
+                    onClearCache = viewModel::clearStemCache,
                     onDownloadModel = { viewModel.downloadAiModel() },
                     onDeleteModel = { viewModel.deleteAiModel() },
                     onSeparateCurrentTrack = { viewModel.separateCurrentTrack() },
@@ -776,25 +780,28 @@ private fun NowPlayingScreen(
     )
     // Tactile Apple Music artwork spring scaling (smaller when paused, full when playing)
     val artScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.90f,
+        targetValue = if (state.isPlaying || state.isLoading) 1.0f else 0.90f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "artScale"
     )
-    var swipeOffset by remember(track.contentUri, state.isLoading) { mutableFloatStateOf(0f) }
+    var swipeOffset by remember { mutableFloatStateOf(0f) }
+    var awaitingArtwork by remember { mutableStateOf(false) }
+    LaunchedEffect(state.isLoading) {
+        if (state.isLoading) {
+            kotlinx.coroutines.delay(240L)
+            awaitingArtwork = true
+        } else awaitingArtwork = false
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
-        // Hardware-accelerated blurred full-bleed artwork backdrop (Apple Music / Symfonium style)
         val bmp = artworkData?.bitmap
-        if (bmp != null) {
+        artworkData?.backdrop?.let { backdrop ->
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = backdrop.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .scale(1.25f)
-                    .blur(75.dp)
-                    .alpha(0.46f)
+                alpha = 0.46f,
+                modifier = Modifier.fillMaxSize()
             )
         }
         Box(
@@ -858,8 +865,7 @@ private fun NowPlayingScreen(
                 modifier = Modifier
                     .fillMaxWidth(0.86f)
                     .aspectRatio(1f)
-                    .pointerInput(track.contentUri, state.isLoading) {
-                        if (state.isLoading) return@pointerInput
+                    .pointerInput(Unit) {
                         coroutineScope {
                             val velocity = VelocityTracker()
                             var settle: Job? = null
@@ -922,7 +928,7 @@ private fun NowPlayingScreen(
                         Icon(Icons.Rounded.Album, contentDescription = null, tint = AccentCyan.copy(alpha = 0.55f), modifier = Modifier.size(110.dp))
                     }
                 }
-                if (state.isLoading) {
+                if (awaitingArtwork && state.isLoading) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = AccentMint)
                     }
@@ -1252,6 +1258,44 @@ private fun SignalStepRow(title: String, detail: String) {
 }
 
 @Composable
+private fun StemCacheControls(state: PlayerUiState, onEnabled: (Boolean) -> Unit, onClear: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    val enabled = !state.isSeparatingStems && !state.cacheBusy
+    val mib = state.stemCacheBytes.coerceAtLeast(0) / 1048576
+    val size = if (state.stemCacheBytes < 0) "…" else "$mib МиБ"
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(SurfaceElevated)
+        .padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Кэш стемов", fontSize = 14.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text("$size · лимит 1 ГиБ", fontSize = 11.sp, color = TextSecondary)
+            }
+            IconButton(onClick = { confirm = true }, enabled = enabled && state.stemCacheBytes > 0) {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Очистить кэш стемов")
+            }
+            Switch(checked = state.useStemCache, onCheckedChange = onEnabled, enabled = enabled,
+                colors = SwitchDefaults.colors(checkedTrackColor = AccentMint))
+        }
+        if (!state.useStemCache || mib >= 1024) {
+            Text(if (!state.useStemCache) "Новый расчёт без чтения и записи кэша."
+                else "Лимит достигнут. Старые стемы доступны, новые не сохраняются.",
+                fontSize = 11.sp, color = TextSecondary)
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Очистить кэш стемов?") },
+            text = { Text("Будут удалены разделённые дорожки ($size). Исходная музыка и модель останутся.") },
+            confirmButton = { TextButton(enabled = enabled, onClick = { confirm = false; onClear() }) {
+                Text("Очистить", color = DangerRed)
+            } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } }
+        )
+    }
+}
+
+@Composable
 private fun CustomAiControls(state: PlayerUiState, onChange: (Int, Int) -> Unit) {
     val enabled = !state.isSeparatingStems
     val percent = state.customOverlap
@@ -1292,6 +1336,8 @@ private fun StemsSheetContent(
     state: PlayerUiState,
     onSelectQuality: (StemQualityUi) -> Unit,
     onCustomAi: (Int, Int) -> Unit,
+    onCacheEnabled: (Boolean) -> Unit,
+    onClearCache: () -> Unit,
     onDownloadModel: () -> Unit,
     onDeleteModel: () -> Unit,
     onSeparateCurrentTrack: () -> Unit,
@@ -1443,7 +1489,7 @@ private fun StemsSheetContent(
         } else {
             Button(
                 onClick = onSeparateCurrentTrack,
-                enabled = state.currentTrack != null && !state.isLoading && !state.isDownloadingModel,
+                enabled = state.currentTrack != null && !state.cacheBusy && !state.isLoading && !state.isDownloadingModel,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentViolet, contentColor = TextPrimary),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -1467,7 +1513,9 @@ private fun StemsSheetContent(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // ALL 4 preset chips fit on ONE screen row without clipping!
+        StemCacheControls(state, onCacheEnabled, onClearCache)
+        Spacer(Modifier.height(12.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
