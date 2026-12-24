@@ -56,7 +56,7 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "=== Overdose C++20 Audio Engine CLI (v0.5.0-beta01) ===\n";
+    std::cout << "=== Overdose C++20 Audio Engine CLI (v0.6.0) ===\n";
 
     std::filesystem::path trackPath;
     std::string preferredDevice;

@@ -101,10 +101,11 @@ Java_com_overdose_player_audio_OverdoseNative_nativeStopOutput(JNIEnv*, jobject,
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobject, jlong handle, jstring path) {
+Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobject, jlong handle, jstring path, jboolean vhq) {
     auto* session = fromHandle(handle);
     if (session == nullptr || path == nullptr) return JNI_FALSE;
-    return session->engine.loadTrack(jstringToStd(env, path)).ok ? JNI_TRUE : JNI_FALSE;
+    const auto quality = vhq == JNI_TRUE ? overdose::StreamQuality::VHQ : overdose::StreamQuality::HQ;
+    return session->engine.loadTrack(jstringToStd(env, path), quality).ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jfloatArray JNICALL
@@ -336,6 +337,12 @@ Java_com_overdose_player_audio_OverdoseNative_nativeGetOutputSampleRate(JNIEnv*,
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeHasEnded(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session && session->engine.hasEnded() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeIsPlaying(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);
     return (session != nullptr && session->engine.state() == overdose::PlaybackState::Playing) ? JNI_TRUE : JNI_FALSE;
@@ -360,6 +367,14 @@ Java_com_overdose_player_audio_OverdoseNative_nativeHasNeonSimd(JNIEnv*, jobject
 #else
     return JNI_FALSE;
 #endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeSpectrum(JNIEnv* env, jobject, jlong handle, jfloatArray bins) {
+    auto* session = fromHandle(handle);
+    if (!session || !bins || env->GetArrayLength(bins) != overdose::Spectrum::bands) return;
+    const auto levels = session->output.spectrum();
+    env->SetFloatArrayRegion(bins, 0, levels.size(), levels.data());
 }
 
 JNIEXPORT jintArray JNICALL

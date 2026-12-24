@@ -146,6 +146,7 @@ oboe::DataCallbackResult OboeAudioOutput::onAudioReady(
     }
 
     engine->render(outFloat, static_cast<std::size_t>(numFrames));
+    if (audioStream->getChannelCount() == 2) meter_.push(outFloat, static_cast<unsigned>(numFrames));
     return oboe::DataCallbackResult::Continue;
 }
 

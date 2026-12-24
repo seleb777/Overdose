@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(Overdose
-    VERSION 0.5.0
+    VERSION 0.6.0
     DESCRIPTION "Overdose C++20 Cross-Platform Audio Player Engine"
     LANGUAGES C CXX
 )

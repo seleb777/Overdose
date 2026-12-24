@@ -2,6 +2,7 @@
 
 #include "overdose/audio_engine.hpp"
 #include "overdose/audio_output.hpp"
+#include "overdose/spectrum.hpp"
 
 #include <oboe/Oboe.h>
 
@@ -29,6 +30,7 @@ public:
     [[nodiscard]] std::string activeDeviceName() const override;
 
     std::array<int32_t, 7> metrics() const;
+    Spectrum::Levels spectrum() noexcept { return meter_.read(activeSampleRate()); }
 
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,
@@ -47,6 +49,7 @@ private:
     AudioOutputConfig lastConfig_{};
     std::atomic<bool> running_{false};
     std::atomic<std::uint32_t> activeSampleRate_{0};
+    Spectrum meter_;
 };
 
 } // namespace overdose

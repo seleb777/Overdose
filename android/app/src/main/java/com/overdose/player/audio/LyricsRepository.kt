@@ -89,7 +89,7 @@ object LyricsRepository {
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.5 (Android)")
+                setRequestProperty("User-Agent", "OverdosePlayer/0.6 (Android)")
             }
 
             val body = try {

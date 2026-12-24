@@ -11,7 +11,9 @@ data class LocalTrack(
     val formatTag: String,
     val durationMs: Long,
     val contentUri: Uri,
-    val directPath: String? = null
+    val directPath: String? = null,
+    val trackNumber: Int = 0,
+    val year: Int = 0
 )
 
 data class StemChannelState(
@@ -54,12 +56,15 @@ data class PlayerUiState(
     val selectedFormatFilter: String = "Все",
     val currentTrack: LocalTrack? = null,
     val isPlaying: Boolean = false,
+    val shuffle: Boolean = false,
     val isLoading: Boolean = false,
     val durationMs: Long = 0L,
     val waveformPeaks: List<Float> = emptyList(),
     val sourceSampleRate: Int = 0,
     val outputSampleRate: Int = 48000,
     val hasSoxBackend: Boolean = false,
+    val preferVhq: Boolean = false,
+    val loadedWithVhq: Boolean = false,
     val hasNeonSimd: Boolean = false,
     val outputDeviceName: String = "Oboe AAudio",
     val exclusiveMode: Boolean = false,

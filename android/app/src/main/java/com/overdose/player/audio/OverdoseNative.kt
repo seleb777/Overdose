@@ -15,8 +15,8 @@ class OverdoseNative(sampleRate: Int = 48000) {
         withSession(Unit) { nativeStopOutput(it) }
     }
 
-    fun loadTrack(path: String): Boolean =
-        withSession(false) { nativeLoadTrack(it, path) }
+    fun loadTrack(path: String, vhq: Boolean): Boolean =
+        withSession(false) { nativeLoadTrack(it, path, vhq) }
 
     fun extractWaveform(path: String, barCount: Int = 72): FloatArray =
         nativeExtractWaveform(path, barCount)
@@ -89,6 +89,8 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun outputSampleRate(): Int =
         withSession(48000) { nativeGetOutputSampleRate(it) }
 
+    fun hasEnded(): Boolean = withSession(false) { nativeHasEnded(it) }
+
     fun isPlaying(): Boolean =
         withSession(false) { nativeIsPlaying(it) }
 
@@ -101,6 +103,8 @@ class OverdoseNative(sampleRate: Int = 48000) {
     fun hasNeonSimd(): Boolean = nativeHasNeonSimd()
 
     fun outputMetrics(): IntArray? = withSession<IntArray?>(null) { nativeOutputMetrics(it) }
+    fun spectrum(bins: FloatArray) = withSession(Unit) { nativeSpectrum(it, bins) }
+    private external fun nativeSpectrum(handle: Long, bins: FloatArray)
     private external fun nativeOutputMetrics(handle: Long): IntArray?
 
     fun outputDeviceName(): String =
@@ -163,7 +167,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeStartOutput(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeEnsureOutputStarted(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeStopOutput(handle: Long)
-    private external fun nativeLoadTrack(handle: Long, path: String): Boolean
+    private external fun nativeLoadTrack(handle: Long, path: String, vhq: Boolean): Boolean
     private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray
     private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
     private external fun nativePrepareAiMix(handle: Long, path: String): Long
@@ -186,6 +190,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeGetSourceSampleRate(handle: Long): Int
     private external fun nativeGetOutputSampleRate(handle: Long): Int
     private external fun nativeIsPlaying(handle: Long): Boolean
+    private external fun nativeHasEnded(handle: Long): Boolean
     private external fun nativeIsStemModeActive(handle: Long): Boolean
     private external fun nativeHasSoxBackend(handle: Long): Boolean
     private external fun nativeHasNeonSimd(): Boolean

@@ -1,5 +1,6 @@
 #include "overdose/audio_engine.hpp"
 #include "overdose/audio_output.hpp"
+#include "overdose/spectrum.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -368,6 +369,7 @@ void testRepeatedTrackSwitch() {
             }
             expect(near(block[1023], sign * 0.25f), "new track reaches unity after fade");
             engine.pause();
+            expect(!engine.hasEnded(), "pause must not advance the playback queue");
             engine.play();
             expect(engine.render(block, 512) == 512 && engine.cursorFrame() == 1024 &&
                    near(block[1023], sign * 0.25f), "pause and resume on new track");
@@ -383,11 +385,42 @@ void testStreamBoundaries() {
     for (unsigned rate : {8000u, 16000u, 22050u, 32000u, 44100u, 48000u,
                           88200u, 96000u, 176400u, 192000u, 384000u}) {
         expect(AudioDecoder::writeWavFile(path, makeConstantBuffer(rate, 2 * rate, 0.25f)).ok, "write rate test");
-        AudioEngine engine(48000);
-        expect(engine.loadTrack(path).ok, "load rate test");
-        engine.play();
-        expect(drain(engine) == 96000, "resampling must preserve the complete two seconds");
+        for (auto quality : {StreamQuality::HQ, StreamQuality::VHQ}) {
+            AudioEngine engine(48000);
+            expect(engine.loadTrack(path, quality).ok, "load rate test");
+            engine.play();
+            expect(drain(engine) == 96000, "resampling must preserve the complete two seconds");
+            expect(engine.hasEnded(), "natural EOF must be visible to the playback queue");
+            engine.seekFrame(0);
+            expect(!engine.hasEnded(), "seek clears natural EOF");
+        }
     }
+
+#ifdef OVERDOSE_WITH_SOXR
+    // The filter's impulse response distinguishes HQ from VHQ even with float output.
+    for (unsigned rate : {44100u, 48000u}) {
+        auto impulse = makeConstantBuffer(rate, 16000, 0.0f);
+        impulse.samples[2 * 1500] = 0.5f;
+        expect(AudioDecoder::writeWavFile(path, impulse).ok, "write resampler impulse");
+        AudioBuffer decoded;
+        expect(AudioDecoder::decodeFile(path, decoded).ok, "read resampler impulse");
+        AudioBuffer reference;
+        Resampler vhq(ResamplerQuality::SoxVeryHigh);
+        expect(vhq.process(decoded, 48000, reference).ok, "render VHQ reference");
+        AudioEngine engine(48000);
+        std::vector<float> standard(4096 * 2), high(4096 * 2);
+        expect(engine.loadTrack(path).ok, "load default HQ");
+        engine.play();
+        expect(engine.render(standard.data(), 4096) == 4096, "render HQ");
+        expect(engine.loadTrack(path, StreamQuality::VHQ).ok, "reopen same track in VHQ");
+        engine.play();
+        expect(engine.render(high.data(), 4096) == 4096, "render VHQ");
+        for (std::size_t i = 0; i < high.size(); ++i)
+            expect(near(high[i], reference.samples[i], 1e-6f), "stream must match VHQ reference");
+        if (rate == 48000) expect(standard == high, "matching rates must bypass both filters");
+        else expect(standard != high, "VHQ must change the conversion filter");
+    }
+#endif
 
     auto mono = makeConstantBuffer(48000, 24000, 0.25f);
     mono.format.channels = 1;
@@ -459,7 +492,24 @@ void testStudioUnityGain() {
 }
 } // namespace
 
+void testSpectrum() {
+    overdose::Spectrum meter;
+    for (float v : meter.read(48000)) expect(v == 0.f, "silence gives a flat spectrum");
+    int last = -1;
+    for (double hz : {94., 1000., 8000.}) {
+        auto source = makeSineBuffer(48000, overdose::Spectrum::length, hz, 0.6f);
+        for (size_t i = 1; i < source.samples.size(); i += 2) source.samples[i] *= -1;
+        meter.push(source.samples.data(), overdose::Spectrum::length);
+        auto bins = meter.read(48000);
+        const auto peak = std::max_element(bins.begin(), bins.end());
+        expect(*peak > 0.75f && peak - bins.begin() > last, "ascending tones, opposite stereo phase");
+        for (float v : bins) expect(v >= 0 && v <= 1, "spectrum range");
+        last = static_cast<int>(peak - bins.begin());
+    }
+}
+
 int main() {
+    testSpectrum();
     testRepeatedTrackSwitch();
     testStreamBoundaries();
     testStudioUnityGain();

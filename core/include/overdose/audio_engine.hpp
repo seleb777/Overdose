@@ -16,6 +16,8 @@
 
 namespace overdose {
 
+enum class StreamQuality { HQ, VHQ };
+
 class AudioEngine {
 public:
     explicit AudioEngine(std::uint32_t outputSampleRate = 48000);
@@ -28,7 +30,7 @@ public:
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
     /// Prefills a bounded stereo buffer without decoding the entire track.
-    Result loadTrack(const std::filesystem::path& filePath);
+    Result loadTrack(const std::filesystem::path& filePath, StreamQuality quality = StreamQuality::HQ);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
 
@@ -71,6 +73,10 @@ public:
     [[nodiscard]] bool preservePitch() const noexcept { return preservePitch_.load(std::memory_order_acquire); }
 
     [[nodiscard]] PlaybackState state() const noexcept { return state_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool hasEnded() const noexcept {
+        std::lock_guard<std::mutex> guard(dataMutex_);
+        return ended_;
+    }
     [[nodiscard]] bool isStemModeActive() const noexcept { return stemModeActive_.load(std::memory_order_acquire); }
     void setStemModeActive(bool enabled) noexcept;
     [[nodiscard]] bool isStreamingMode() const noexcept { return streamingActive_.load(std::memory_order_acquire); }
@@ -93,7 +99,8 @@ public:
 private:
     void queueSeekLocked(std::size_t target) noexcept;
     void stopStreamThread() noexcept;
-    void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels);
+    void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels,
+                          StreamQuality quality);
     void ringClear() noexcept;
     std::size_t ringAvailableReadFrames() const noexcept;
     std::size_t ringAvailableWriteFrames() const noexcept;

@@ -1,9 +1,46 @@
-// JVM-only checks. Compile together with AiWindowPlan.kt and CollapseGesture.kt.
+// JVM-only checks. Compile with ArtistCredits.kt, AiWindowPlan.kt, PlaybackQueue.kt and CollapseGesture.kt.
+import com.overdose.player.audio.artistNames
+import com.overdose.player.audio.creditedTo
+import com.overdose.player.audio.matchesRelease
+import com.overdose.player.audio.releaseSlug
+import com.overdose.player.audio.PlaybackQueue
 import com.overdose.player.audio.AiWindowPlan
 import com.overdose.player.audio.N_SAMPLES
 import com.overdose.player.ui.shouldCollapse
 
 fun main() {
+    check(matchesRelease("Midix","HYPERPOP ATTACK","Midix – HYPERPOP ATTACK | Риса за Творчество"))
+    check(matchesRelease("MIDIX","Твои фото","Midix — Твои фото: рецензии и оценки | РЗТ"))
+    check(matchesRelease("тёмный принц","MILITANTUM","темный принц – MILITANTUM | РЗТ"))
+    check(!matchesRelease("Midix","Твои фото","Другой — Твои фото: рецензии и оценки | РЗТ"))
+    check(!matchesRelease("Midix","Твои фото","Midix — Твои фото (Remix) | РЗТ"))
+    check(!matchesRelease("Midix","Твои фото","Страница не найдена"))
+    check(releaseSlug("Твои фото") == "tvoi-foto")
+    check(artistNames("Fear, and Loathing in Las Vegas").size == 1)
+    check(artistNames("Tyler, The Creator").size == 1)
+    check(artistNames("AC/DC").size == 1)
+    check(artistNames("А, Б feat. В; А") == listOf("А", "Б", "В"))
+    check(creditedTo("Earth, Wind & Fire", "Earth, Wind & Fire"))
+    check(creditedTo("One ft. Two", "TWO"))
+    check(!creditedTo("One ft. Two", "Tw"))
+    val queue = PlaybackQueue<Int>(kotlin.random.Random(42))
+    check(queue.move(1) == null)
+    repeat(100) {
+        val list = (0..it).toList()
+        val first = queue.start(list, null, true)
+        val sequence = listOf(first) + List(it) { checkNotNull(queue.move(1, automatic = true)) }
+        check(sequence.sorted() == list)
+        check(queue.move(1, automatic = true) == null)
+        for (i in sequence.lastIndex - 1 downTo 0) check(queue.move(-1) == sequence[i])
+        queue.changeMode(false)
+        check(queue.move(1) == (first + 1) % list.size)
+        check(queue.move(-1) == first)
+        queue.changeMode(true)
+        check(queue.order.first() == first && queue.order.sorted() == list)
+        check(queue.start(list, list.last(), false) == list.last())
+        check(queue.move(1, automatic = true) == null)
+    }
+    println("Passed 100 queue sizes, shuffle, history, mode changes and automatic stop")
     check(!shouldCollapse(0f, 800f, 1200f))
     check(!shouldCollapse(0.02f, 800f, 1200f))
     check(!shouldCollapse(0.12f, 800f, 100f))

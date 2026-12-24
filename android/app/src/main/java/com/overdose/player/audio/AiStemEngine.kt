@@ -60,7 +60,7 @@ object AiStemEngine {
             activeConn.instanceFollowRedirects = true
             activeConn.connectTimeout = 15_000
             activeConn.readTimeout = 30_000
-            activeConn.setRequestProperty("User-Agent", "OverdosePlayer/0.5 (Android)")
+            activeConn.setRequestProperty("User-Agent", "OverdosePlayer/0.6 (Android)")
             val code = activeConn.responseCode
             if (code != HttpURLConnection.HTTP_OK) error("HTTP $code при скачивании HTDemucs")
             val totalBytes = activeConn.contentLengthLong.takeIf { it > 0L } ?: (166L * 1024L * 1024L)

@@ -52,6 +52,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -124,6 +127,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.overdose.player.audio.AlbumArtLoader
+import com.overdose.player.audio.artistNames
 import com.overdose.player.audio.AiWindowPlan
 import com.overdose.player.audio.aiThreadLimit
 import com.overdose.player.audio.ArtworkData
@@ -156,6 +160,30 @@ fun OverdoseApp(
 ) {
     val state by viewModel.uiState.collectAsState()
     var showNowPlaying by remember { mutableStateOf(false) }
+    val libraryScroll = rememberLazyListState()
+    var artist by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedAlbum by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var chooseArtist by remember { mutableStateOf(emptyList<String>()) }
+    fun openProfile(name: String) {
+        selectedAlbum = null
+        artist = name
+        chooseArtist = emptyList()
+        showNowPlaying = false
+    }
+    fun openArtist(credit: String) {
+        val names = artistNames(credit)
+        // Punctuation can also be part of a band's name. Offer the exact tag too.
+        if (names.size > 1) chooseArtist = names + credit.trim() else openProfile(names.first())
+    }
+    val playingTrack = state.currentTrack
+    if (playingTrack != null && !state.isLoading) {
+        AutoRating(playingTrack.artist,playingTrack.title,true,playingTrack.year)
+        val album = playingTrack.album.trim()
+        if (album.isNotEmpty() && !album.equals(playingTrack.title.trim(), true)) {
+            val primary = remember(playingTrack.artist) { artistNames(playingTrack.artist).first() }
+            AutoRating(primary,album,false,playingTrack.year,delayMs = 6500L)
+        }
+    }
     val expanded = showNowPlaying && state.currentTrack != null
     val reveal = remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -176,7 +204,26 @@ fun OverdoseApp(
         Box(if (expanded) Modifier.clearAndSetSemantics {}.drawWithContent {
             if (reveal.value) drawContent()
         } else Modifier) {
-            LibraryScreen(
+            val activeArtist = artist
+            if (activeArtist != null) key(activeArtist) {
+                ArtistScreen(
+                    activeArtist, state, viewModel.positionMs, selectedAlbum,
+                    visibleScreen = !expanded,
+                    onAlbum = { selectedAlbum = it },
+                    onBack = { artist = null },
+                    onPlay = { tracks, track, mix ->
+                        if (track == null) viewModel.playCollection(tracks, mix)
+                        else viewModel.playTrack(track, tracks)
+                        showNowPlaying = true
+                    },
+                    onExpand = { showNowPlaying = true },
+                    onTogglePlayPause = viewModel::togglePlayPause,
+                    onNext = viewModel::playNext
+                )
+            } else LibraryScreen(
+                scroll = libraryScroll,
+                onArtist = ::openArtist,
+                onMix = { viewModel.playCollection(it, true); showNowPlaying = true },
                 state = state,
                 positionMsFlow = viewModel.positionMs,
                 filteredTracks = remember(state.tracks, state.searchQuery, state.selectedFormatFilter) { viewModel.filteredTracks() },
@@ -199,6 +246,9 @@ fun OverdoseApp(
             SwipeDownPlayer(onDismiss = { showNowPlaying = false }, reveal = reveal) { collapse ->
                 NowPlayingScreen(
                     state = state,
+                    onArtist = ::openArtist,
+                    onShuffle = viewModel::toggleShuffle,
+                    readSpectrum = viewModel::spectrum,
                     positionMsFlow = viewModel.positionMs,
                     onCollapse = collapse,
                     onTogglePlayPause = { viewModel.togglePlayPause() },
@@ -218,6 +268,20 @@ fun OverdoseApp(
             }
         }
 
+        if (chooseArtist.isNotEmpty()) {
+            ModalBottomSheet(onDismissRequest = { chooseArtist = emptyList() }, containerColor = SurfaceCard) {
+                LazyColumn(Modifier.navigationBarsPadding().padding(horizontal = 20.dp)) {
+                    item { Text("Исполнители", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary) }
+                    itemsIndexed(chooseArtist) { index, name ->
+                        if (index == chooseArtist.lastIndex) {
+                            Text("Как в тегах", color = TextSecondary, fontSize = 13.sp)
+                        }
+                        Text(name, Modifier.fillMaxWidth().clickable { openProfile(name) }.padding(vertical = 16.dp),
+                            color = AccentMint, fontSize = 17.sp)
+                    }
+                }
+            }
+        }
         if (showSignalPathSheet) {
             ModalBottomSheet(
                 onDismissRequest = { showSignalPathSheet = false },
@@ -295,6 +359,9 @@ fun OverdoseApp(
 
 @Composable
 private fun LibraryScreen(
+    scroll: androidx.compose.foundation.lazy.LazyListState,
+    onArtist: (String) -> Unit,
+    onMix: (List<LocalTrack>) -> Unit,
     state: PlayerUiState,
     positionMsFlow: StateFlow<Long>,
     filteredTracks: List<LocalTrack>,
@@ -385,7 +452,7 @@ private fun LibraryScreen(
         OutlinedTextField(
             value = state.searchQuery,
             onValueChange = onSearchChange,
-            placeholder = { Text("Поиск по трекам и артистам", color = TextSecondary, fontSize = 14.sp) },
+            placeholder = { Text("Треки, артисты, альбомы", color = TextSecondary, fontSize = 14.sp) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary) },
             singleLine = true,
             shape = RoundedCornerShape(16.dp),
@@ -480,6 +547,7 @@ private fun LibraryScreen(
                 }
             } else {
                 LazyColumn(
+                    state = scroll,
                     contentPadding = PaddingValues(bottom = 12.dp)
                 ) {
                     if (recentTracks.isNotEmpty()) {
@@ -500,26 +568,32 @@ private fun LibraryScreen(
                                 items(recentTracks, key = { "rec_${it.id}" }) { track ->
                                     RecentAlbumCard(
                                         track = track,
+                                        onArtist = onArtist,
                                         isActive = state.currentTrack?.id == track.id,
                                         onClick = { onTrackClick(track) }
                                     )
                                 }
                             }
                         }
-                        item(key = "all_tracks_header") {
+                    }
+                    item(key = "all_tracks_header") {
+                        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "Все треки (${filteredTracks.size})",
+                                text = "Треки (${filteredTracks.size})",
                                 color = TextPrimary,
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp)
+                                modifier = Modifier.weight(1f)
                             )
+                            MixButton { onMix(filteredTracks) }
                         }
                     }
 
                     items(filteredTracks, key = { it.id }) { track ->
                         TrackRow(
                             track = track,
+                            onArtist = onArtist,
                             isActive = state.currentTrack?.id == track.id,
                             onClick = { onTrackClick(track) },
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
@@ -542,7 +616,7 @@ private fun LibraryScreen(
 }
 
 @Composable
-private fun RecentAlbumCard(track: LocalTrack, isActive: Boolean, onClick: () -> Unit) {
+private fun RecentAlbumCard(track: LocalTrack, isActive: Boolean, onArtist: (String) -> Unit, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .width(132.dp)
@@ -590,6 +664,7 @@ private fun RecentAlbumCard(track: LocalTrack, isActive: Boolean, onClick: () ->
         )
         Text(
             text = track.artist,
+            modifier = Modifier.clickable { onArtist(track.artist) },
             color = TextSecondary,
             fontSize = 11.sp,
             maxLines = 1,
@@ -599,11 +674,12 @@ private fun RecentAlbumCard(track: LocalTrack, isActive: Boolean, onClick: () ->
 }
 
 @Composable
-private fun TrackRow(
+internal fun TrackRow(
     track: LocalTrack,
     isActive: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onArtist: ((String) -> Unit)? = null
 ) {
     Row(
         modifier = modifier
@@ -654,6 +730,7 @@ private fun TrackRow(
                 }
                 Text(
                     text = track.artist,
+                    modifier = if (onArtist == null) Modifier else Modifier.clickable { onArtist(track.artist) },
                     color = TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -668,7 +745,7 @@ private fun TrackRow(
 }
 
 @Composable
-private fun MiniPlayerBar(
+internal fun MiniPlayerBar(
     state: PlayerUiState,
     positionMsFlow: StateFlow<Long>,
     onClick: () -> Unit,
@@ -764,6 +841,9 @@ private fun MiniProgressHairline(positionMsFlow: StateFlow<Long>, durationMs: Lo
 @Composable
 private fun NowPlayingScreen(
     state: PlayerUiState,
+    onArtist: (String) -> Unit,
+    onShuffle: () -> Unit,
+    readSpectrum: (FloatArray) -> Unit,
     positionMsFlow: StateFlow<Long>,
     onCollapse: () -> Unit,
     onTogglePlayPause: () -> Unit,
@@ -777,7 +857,7 @@ private fun NowPlayingScreen(
 ) {
     val track = state.currentTrack ?: return
     val context = LocalContext.current
-    val artworkData = rememberArtwork(context, track, 768)
+    val artworkData = rememberArtwork(context, track, 768, keepUntilLoaded = true)
     val topAmbient by animateColorAsState(
         targetValue = artworkData?.ambientColor ?: Color(0xFF13222B),
         animationSpec = tween(durationMillis = 450),
@@ -789,6 +869,8 @@ private fun NowPlayingScreen(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "artScale"
     )
+    val showSpectrum = watchRatings("spectrum") { it.getBoolean("spectrum",true) }
+    var largeSpectrum by remember { mutableStateOf(false) }
     var swipeOffset by remember { mutableFloatStateOf(0f) }
     var awaitingArtwork by remember { mutableStateOf(false) }
     LaunchedEffect(state.isLoading) {
@@ -798,7 +880,7 @@ private fun NowPlayingScreen(
         } else awaitingArtwork = false
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
+    Box(modifier = Modifier.fillMaxSize().enterPanel(Unit).background(ObsidianBg)) {
         val bmp = artworkData?.bitmap
         artworkData?.backdrop?.let { backdrop ->
             Image(
@@ -913,26 +995,22 @@ private fun NowPlayingScreen(
                         scaleY = artScale
                     }
                     .clip(RoundedCornerShape(26.dp))
+                    .clickable(enabled = showSpectrum, onClickLabel = "Изменить размер спектра") { largeSpectrum = !largeSpectrum }
                     .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = track.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Brush.linearGradient(listOf(Color(0xFF1A2935), Color(0xFF121822), Color(0xFF1B152B)))),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Album, contentDescription = null, tint = AccentCyan.copy(alpha = 0.55f), modifier = Modifier.size(110.dp))
+                androidx.compose.animation.Crossfade(
+                    targetState = bmp, animationSpec = tween(230), label = "cover",
+                    modifier = Modifier.fillMaxSize()
+                ) { cover ->
+                    if (cover != null) Image(
+                        bitmap = cover.asImageBitmap(), contentDescription = track.title,
+                        contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
+                    ) else Box(Modifier.fillMaxSize().background(SurfaceCard), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Album, null, tint = AccentCyan.copy(alpha = 0.55f), modifier = Modifier.size(110.dp))
                     }
                 }
+                if (showSpectrum) LiveSpectrum(state.isPlaying, largeSpectrum, readSpectrum)
                 if (awaitingArtwork && state.isLoading) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = AccentMint)
@@ -943,7 +1021,8 @@ private fun NowPlayingScreen(
             Spacer(modifier = Modifier.height(22.dp))
 
             // Title & artist
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,
                     color = TextPrimary,
@@ -953,13 +1032,14 @@ private fun NowPlayingScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = track.artist,
-                    color = TextPrimary.copy(alpha = 0.72f),
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(Modifier.clickable { onArtist(track.artist) }, verticalAlignment = Alignment.CenterVertically) {
+                    Text(track.artist, Modifier.weight(1f, fill = false), color = TextPrimary.copy(alpha = 0.8f),
+                        fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = TextSecondary)
+                }
+            }
+
+                RatingPill(track.artist, track.title, onOpenSignalPath)
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -1012,6 +1092,9 @@ private fun NowPlayingScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                androidx.compose.material3.IconToggleButton(checked = state.shuffle, onCheckedChange = { onShuffle() }) {
+                    Icon(Icons.Rounded.Shuffle, "Случайный порядок", tint = if (state.shuffle) AccentMint else TextSecondary)
+                }
                 IconButton(onClick = onPrevious, modifier = Modifier.size(54.dp)) {
                     Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий", tint = TextPrimary, modifier = Modifier.size(36.dp))
                 }
@@ -1032,6 +1115,9 @@ private fun NowPlayingScreen(
                 }
                 IconButton(onClick = onNext, modifier = Modifier.size(54.dp)) {
                     Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий", tint = TextPrimary, modifier = Modifier.size(36.dp))
+                }
+                IconButton(onClick = { onArtist(track.artist) }) {
+                    Icon(Icons.Rounded.Person, "Профиль исполнителя", tint = TextSecondary)
                 }
             }
 
@@ -1226,6 +1312,32 @@ private fun SignalPathSheetContent(
 
         SignalStepRow("1. Декодер", "$fmt · $srcKhz (miniaudio · stereo float32)")
         SignalStepRow("2. Ресэмплер", resamplerLabel(state) + " → " + outKhz)
+        if (state.hasSoxBackend) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                for (vhq in listOf(false, true)) {
+                    FilterChip(
+                        selected = state.preferVhq == vhq,
+                        onClick = { viewModel.setResamplerVhq(vhq) },
+                        label = { Text(if (vhq) "SoX VHQ" else "SoX HQ", fontWeight = FontWeight.SemiBold) },
+                        shape = RoundedCornerShape(50),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = SurfaceElevated, labelColor = TextSecondary,
+                            selectedContainerColor = AccentMint, selectedLabelColor = Color(0xFF04120A)
+                        ),
+                        border = null
+                    )
+                }
+            }
+            val quality = if (state.preferVhq) "VHQ · расчёты Float64, выше нагрузка на процессор."
+                          else "HQ · стандартное качество, меньше нагрузка на процессор."
+            val usage = when {
+                state.preferVhq != state.loadedWithVhq -> "Применится при следующем открытии трека."
+                state.isStemModeActive -> "Выбор относится к исходному треку, без стемов."
+                state.sourceSampleRate == state.outputSampleRate -> "Частоты совпадают, пересчёт не нужен."
+                else -> "Используется для текущего трека."
+            }
+            Text("$quality $usage", color = TextSecondary, fontSize = 12.sp)
+        }
         SignalStepRow("3. SIMD-ускорение", if (state.hasNeonSimd) "Сборка ARM64 · NEON" else "Scalar fallback")
         val monitor = metrics
         if (monitor != null) {
@@ -1263,6 +1375,27 @@ private fun SignalPathSheetContent(
                 onCheckedChange = { onToggleExclusive() },
                 colors = SwitchDefaults.colors(checkedTrackColor = AccentCyan)
             )
+        }
+        val prefs = LocalContext.current.getSharedPreferences("rzt",0)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Живой спектр", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text("Коснись обложки, чтобы развернуть визуализацию", color = TextSecondary, fontSize = 12.sp)
+            }
+            Switch(checked = watchRatings("spectrum") { it.getBoolean("spectrum",true) },
+                onCheckedChange = { prefs.edit().putBoolean("spectrum", it).apply() })
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Автопоиск оценок РЗТ", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text("Поиск по названию на сайте РЗТ для текущей песни, её альбома и видимых релизов артиста. Оценки сохраняются на устройстве.",
+                    color = TextSecondary, fontSize = 12.sp)
+            }
+            Switch(checked = automaticRatings(), onCheckedChange = { prefs.edit().putBoolean("automatic", it).apply() })
+        }
+        state.currentTrack?.let { track ->
+            RztCard(track.artist, track.title, trackMode = true)
+            ReleaseDate(track, false)
         }
     }
 }
@@ -1808,8 +1941,9 @@ private fun LyricsSheetContent(
 }
 
 @Composable
-private fun rememberArtwork(context: android.content.Context, track: LocalTrack, size: Int): ArtworkData? {
-    var artwork by remember(track.contentUri, size) {
+internal fun rememberArtwork(context: android.content.Context, track: LocalTrack, size: Int,
+                             keepUntilLoaded: Boolean = false): ArtworkData? {
+    var artwork by remember(if (keepUntilLoaded) null else track.contentUri, size) {
         mutableStateOf(AlbumArtLoader.getCached(track, size))
     }
     LaunchedEffect(track.contentUri, size) {
@@ -1819,7 +1953,7 @@ private fun rememberArtwork(context: android.content.Context, track: LocalTrack,
 }
 
 @Composable
-private fun TrackArtwork(
+internal fun TrackArtwork(
     track: LocalTrack,
     modifier: Modifier = Modifier,
     targetPx: Int = 256,
@@ -1908,7 +2042,7 @@ private fun resamplerLabel(state: PlayerUiState) = when {
     state.isStemModeActive -> "Стемы"
     state.sourceSampleRate <= 0 -> "PCM"
     state.sourceSampleRate == state.outputSampleRate -> "Без ресэмплинга в ядре"
-    state.hasSoxBackend -> "SoX HQ"
+    state.hasSoxBackend -> if (state.loadedWithVhq) "SoX VHQ" else "SoX HQ"
     else -> "Cubic"
 }
 
@@ -1943,6 +2077,9 @@ fun OverdoseNowPlayingPreview() {
             contentUri = Uri.EMPTY
         )
         NowPlayingScreen(
+            onArtist = {},
+            onShuffle = {},
+            readSpectrum = {},
             state = PlayerUiState(
                 currentTrack = sampleTrack,
                 isPlaying = true,

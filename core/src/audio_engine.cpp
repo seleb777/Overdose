@@ -198,7 +198,8 @@ void AudioEngine::stopStreamThread() noexcept {
     streamingActive_.store(false, std::memory_order_release);
 }
 
-void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels) {
+void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels,
+                                   [[maybe_unused]] StreamQuality quality) {
     ma_decoder decoder{};
     if (openMiniaudioDecoder(path, decoder) != MA_SUCCESS) {
         streamEof_.store(true, std::memory_order_release);
@@ -213,7 +214,9 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
     if (needResample) {
         soxr_error_t err = nullptr;
         const soxr_io_spec_t ioSpec = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
-        const soxr_quality_spec_t qSpec = soxr_quality_spec(SOXR_HQ, 0);
+        const auto qSpec = quality == StreamQuality::VHQ
+            ? soxr_quality_spec(SOXR_VHQ, SOXR_DOUBLE_PRECISION)
+            : soxr_quality_spec(SOXR_HQ, 0);
         const soxr_runtime_spec_t rSpec = soxr_runtime_spec(1);
         resampler = soxr_create(
             static_cast<double>(srcRate),
@@ -385,7 +388,7 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
     ma_decoder_uninit(&decoder);
 }
 
-Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
+Result AudioEngine::loadTrack(const std::filesystem::path& filePath, StreamQuality quality) {
     // Quick header probe (does NOT decode the whole file into RAM!)
     ma_decoder probe{};
     if (openMiniaudioDecoder(filePath, probe) != MA_SUCCESS) {
@@ -441,7 +444,7 @@ Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
 
     streamStopFlag_.store(false, std::memory_order_release);
     streamingActive_.store(true, std::memory_order_release);
-    streamThread_ = std::thread(&AudioEngine::streamThreadMain, this, filePath, targetRate, channels);
+    streamThread_ = std::thread(&AudioEngine::streamThreadMain, this, filePath, targetRate, channels, quality);
 
     // Pre-buffer ~8192 frames (~170ms) so the very first play() starts instantly with zero underrun!
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);

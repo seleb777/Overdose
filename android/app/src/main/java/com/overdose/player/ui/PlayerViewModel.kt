@@ -16,6 +16,7 @@ import com.overdose.player.audio.LyricsState
 import com.overdose.player.audio.MediaLibraryScanner
 import com.overdose.player.audio.OverdoseNative
 import com.overdose.player.audio.PlayerUiState
+import com.overdose.player.audio.PlaybackQueue
 import com.overdose.player.audio.StemPresetUi
 import com.overdose.player.audio.StemQualityUi
 import com.overdose.player.audio.defaultStems
@@ -43,7 +44,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val sourceLock = Mutex()
     private var selection = 0L
-    private var queue = emptyList<LocalTrack>()
+    private val queue = PlaybackQueue<LocalTrack>()
     private var lyricsJob: Job? = null
     private var trackLoadJob: Job? = null
     private var waveformJob: Job? = null
@@ -55,7 +56,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var activeReadablePath: String? = null
 
     private val aiPreferences = application.getSharedPreferences("ai_separation", Context.MODE_PRIVATE)
+    private val playbackPreferences = application.getSharedPreferences("playback", Context.MODE_PRIVATE)
     private val _uiState = MutableStateFlow(PlayerUiState(
+        preferVhq = playbackPreferences.getBoolean("sox_vhq", false),
+        shuffle = playbackPreferences.getBoolean("shuffle", false),
         customOverlap = aiPreferences.getInt("overlap", 15).coerceIn(5, 40),
         customThreads = aiPreferences.getInt("threads", 4).coerceIn(1, aiThreadLimit)
     ))
@@ -112,6 +116,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val posMs = (cursor * 1000L) / sr
                 val durMs = (total * 1000L) / sr
                 val playing = native.isPlaying()
+                if (snap.isPlaying && !playing && native.hasEnded() && cursor > 0) {
+                    val next = queue.move(1, automatic = true)
+                    if (next != null) {
+                        loadSelection(next)
+                        continue
+                    }
+                }
 
                 if (_positionMs.value != posMs) {
                     _positionMs.value = posMs
@@ -171,14 +182,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun playTrack(track: LocalTrack) {
-        val filtered = filteredTracks()
-        val chosen = if (filtered.any { it.contentUri == track.contentUri }) filtered else listOf(track)
-        loadSelection(track, chosen)
+    fun playTrack(track: LocalTrack, tracks: List<LocalTrack> = filteredTracks()) {
+        val chosen = if (track in tracks) tracks else listOf(track)
+        loadSelection(queue.start(chosen, track, _uiState.value.shuffle))
     }
 
-    private fun loadSelection(track: LocalTrack, chosen: List<LocalTrack>, index: Int = -1) {
-        requestedIndex = index
+    private fun setShuffle(enabled: Boolean) {
+        playbackPreferences.edit().putBoolean("shuffle", enabled).apply()
+        _uiState.update { it.copy(shuffle = enabled) }
+    }
+
+    fun toggleShuffle() {
+        val enabled = !_uiState.value.shuffle
+        queue.changeMode(enabled)
+        setShuffle(enabled)
+    }
+
+    fun playCollection(tracks: List<LocalTrack>, mix: Boolean) {
+        if (tracks.isEmpty()) return
+        setShuffle(mix)
+        loadSelection(queue.start(tracks, null, mix))
+    }
+
+    private fun loadSelection(track: LocalTrack) {
         val request = ++selection
         trackLoadJob?.cancel()
         prefetchJob?.cancel()
@@ -197,12 +223,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val path = withContext(Dispatchers.IO) {
                         MediaLibraryScanner.resolveNativeReadablePath(getApplication(), track)
                     } ?: error("Не удалось прочитать файл")
-                    val exclusive = _uiState.value.exclusiveMode
+                    val settings = _uiState.value
+                    val vhq = settings.hasSoxBackend && settings.preferVhq
                     withContext(Dispatchers.IO) {
                         ensureActive()
-                        check(native.loadTrack(path)) { "Не удалось открыть формат " + track.formatTag }
+                        check(native.loadTrack(path, vhq)) { "Не удалось открыть формат " + track.formatTag }
                         ensureActive()
-                        check(native.ensureOutputStarted(exclusive)) { "Недоступен аудиовыход" }
+                        check(native.ensureOutputStarted(settings.exclusiveMode)) { "Недоступен аудиовыход" }
                     }
                     ensureActive()
                     if (selection != request) return@launch
@@ -214,7 +241,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val duration = native.totalFrames() * 1000L / rate
                     val device = native.outputDeviceName()
                     activeReadablePath = path
-                    queue = chosen
+                    val chosen = queue.order
                     _positionMs.value = 0L
                     val waveKey = "$path:$duration"
                     val cachedWave = waveforms.get(waveKey)
@@ -222,6 +249,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             currentTrack = track, isLoading = false, isPlaying = true,
+                            loadedWithVhq = vhq,
                             durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
                             sourceSampleRate = native.sourceSampleRate(), outputSampleRate = rate,
                             outputDeviceName = device, exclusiveMode = device == "Oboe Excl",
@@ -326,21 +354,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(preservePitch = next) }
     }
 
-    private var requestedIndex = -1
-
     private fun skip(delta: Int) {
-        val list = queue
-        if (list.isEmpty()) return
-        val current = _uiState.value
-        val idx = if (current.isLoading && requestedIndex in list.indices) requestedIndex
-            else list.indexOfFirst { it.contentUri == current.currentTrack?.contentUri }
-        if (idx < 0) return
-        val next = (idx + delta + list.size) % list.size
-        loadSelection(list[next], list, next)
+        queue.move(delta)?.let(::loadSelection)
     }
 
     fun playNext() = skip(1)
     fun playPrevious() = skip(-1)
+
+    fun spectrum(bins: FloatArray) = native.spectrum(bins)
 
     suspend fun outputMetrics(): Pair<IntArray, String>? = withContext(Dispatchers.IO) {
         val values = native.outputMetrics() ?: return@withContext null
@@ -357,6 +378,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             else -> route?.productName?.toString() ?: "Системный маршрут"
         }
         values to name
+    }
+
+    fun setResamplerVhq(vhq: Boolean) {
+        playbackPreferences.edit().putBoolean("sox_vhq", vhq).apply()
+        _uiState.update { it.copy(preferVhq = vhq) }
     }
 
     fun toggleExclusiveMode() {
@@ -694,7 +720,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val q = state.searchQuery.trim()
             val matchesQuery = q.isEmpty() ||
                 track.title.contains(q, ignoreCase = true) ||
-                track.artist.contains(q, ignoreCase = true)
+                track.artist.contains(q, ignoreCase = true) ||
+                track.album.contains(q, ignoreCase = true)
             matchesFormat && matchesQuery
         }
     }
