@@ -3,6 +3,7 @@
 package com.overdose.player.audio
 
 import android.content.Context
+import com.overdose.player.R
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
@@ -24,6 +25,24 @@ object AlbumArtLoader {
     }
     private val workers = Dispatchers.IO.limitedParallelism(3)
     fun trim() = cache.evictAll()
+
+    private val sleeves = intArrayOf(R.drawable.sleeve_tide, R.drawable.sleeve_dusk,
+        R.drawable.sleeve_bloom, R.drawable.sleeve_iris, R.drawable.sleeve_echo, R.drawable.sleeve_pulse)
+
+    // One cached bitmap per illustration and size class, regardless of library size.
+    suspend fun illustration(context: Context, title: String, px: Int): ArtworkData? {
+        val sample = if (px <= 192) 4 else if (px <= 400) 2 else 1
+        val id = sleeves[Math.floorMod(title.hashCode(), sleeves.size)]
+        val key = "illustration:$id:$sample"
+        cache.get(key)?.let { return it }
+        return withContext(workers) {
+            cache.get(key)?.let { return@withContext it }
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = BitmapFactory.decodeResource(context.resources, id, options) ?: return@withContext null
+            ArtworkData(bitmap, if (id == R.drawable.sleeve_tide) Color(0xFF76E3FF)
+                else extractAmbientColor(bitmap)).also { cache.put(key, it) }
+        }
+    }
 
     suspend fun load(context: Context, track: LocalTrack, targetPx: Int = 512): ArtworkData? {
         val key = "${track.key}:${track.modified}:$targetPx"

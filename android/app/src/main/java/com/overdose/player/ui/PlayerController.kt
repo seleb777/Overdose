@@ -101,7 +101,8 @@ class PlayerController(private val app: Application) {
             while (isActive && uiState.value.isPlaying) {
                 val state = uiState.value
                 _positionMs.value = native.cursorFrame() * 1000 / state.outputSampleRate.coerceAtLeast(1)
-                if (visible && state.reactive && motionAllowed) _peak.value = native.peak()
+                val meter = visible && state.reactive && motionAllowed && _peak.subscriptionCount.value > 0
+                if (meter) _peak.value = native.peak()
                 if (!native.isPlaying() || !native.outputRunning()) {
                     val next = state.queue.adjacent(state.currentTrack ?: break, 1, false)
                     when {
@@ -116,7 +117,7 @@ class PlayerController(private val app: Application) {
                 delay(when {
                     remaining in 1..600 -> 25L
                     !visible -> 300L
-                    state.reactive && motionAllowed -> 50L
+                    meter -> 50L
                     else -> 100L
                 })
             }

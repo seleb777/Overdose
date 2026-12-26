@@ -17,6 +17,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.res.painterResource
+import com.overdose.player.R
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -91,16 +99,6 @@ internal fun Library(
         Row(Modifier.fillMaxWidth().padding(start = if (group == null) 20.dp else 4.dp, end = 8.dp)
             .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (group != null) Tool(Icons.AutoMirrored.Rounded.ArrowBack, "Назад") { group = null }
-            if (home) {
-                val accent = Accent
-                Canvas(Modifier.padding(end = 8.dp).size(28.dp)) {
-                    // The cut in the record reappears on the transport key and playhead.
-                    val r = size.width * .4f
-                    drawCircle(accent, r, style = androidx.compose.ui.graphics.drawscope.Stroke(size.width * .15f))
-                    drawLine(accent, androidx.compose.ui.geometry.Offset(size.width * .63f, 0f),
-                        androidx.compose.ui.geometry.Offset(size.width * .37f, size.height), size.width * .1f)
-                }
-            }
             Text(group?.substringBefore('\n') ?: if (home) "Overdose" else page.title,
                 Modifier.weight(1f), style = if (group == null) Display else Heading,
                 color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -129,19 +127,12 @@ internal fun Library(
             }
             if (home && rows.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Недавно добавлены", Modifier.weight(1f), style = Heading, color = Ink)
-                        Tool(Icons.Rounded.LibraryMusic, "К медиатеке", Accent) { navigate(Page.Library) }
+                    Highlights(rows, play)
+                    Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Все треки", style = Heading, color = Ink)
+                        Text(rows.size.toString(), Modifier.weight(1f).padding(start = 8.dp), color = Subtle, style = Figures)
+                        Tool(Icons.Rounded.LibraryMusic, "К фонотеке", Accent) { navigate(Page.Library) }
                     }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(rows.take(8), key = { it.key }) { track ->
-                            Column(Modifier.width(160.dp).clickable { play(track, rows) }) {
-                                Cover(artwork(track, 384), Modifier.fillMaxWidth().aspectRatio(1f), track.title)
-                                TrackText(track, Modifier.padding(top = 8.dp))
-                            }
-                        }
-                    }
-                    Text("Все треки  ·  ${rows.size}", Modifier.padding(top = 24.dp, bottom = 8.dp), color = Ink, style = Heading)
                 }
             }
             if (section == Section.Lists && group == null) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -154,7 +145,7 @@ internal fun Library(
                 items(entries, key = { it.key }) { (name, tracks) ->
                     Column(Modifier.clickable { group = name }.padding(vertical = 8.dp)) {
                         val shape = if (section == Section.Artists) CircleShape else androidx.compose.ui.graphics.RectangleShape
-                        Cover(artwork(tracks.firstOrNull(), 384), Modifier.fillMaxWidth().aspectRatio(1f).clip(shape), name)
+                        Cover(artwork(tracks.firstOrNull(), 384), Modifier.fillMaxWidth().aspectRatio(1f).clip(shape))
                         Text(name.substringBefore('\n'), Modifier.padding(top = 8.dp), color = Ink,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(if (section == Section.Albums) name.substringAfter('\n') else "Треков  ·  ${tracks.size}",
@@ -164,7 +155,8 @@ internal fun Library(
             } else if (rows.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.padding(vertical = 24.dp, horizontal = 4.dp)) {
                     if (state.tracks.isEmpty() && !state.scanning && home) {
-                        Cover(null, Modifier.fillMaxWidth().height(172.dp).padding(bottom = 16.dp), "Overdose")
+                        Image(painterResource(R.drawable.sleeve_tide), null,
+                            Modifier.fillMaxWidth().height(196.dp).padding(bottom = 16.dp), contentScale = ContentScale.Crop)
                     }
                     Text(when {
                         (results == null && (search || section != Section.Songs)) || state.scanning -> "Читаем медиатеку…"
@@ -198,7 +190,7 @@ internal fun Library(
 internal fun Song(t: LocalTrack, active: Boolean, play: () -> Unit, action: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = play).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Cover(artwork(t, 144), Modifier.size(48.dp), t.title)
+        Cover(artwork(t, 144), Modifier.size(48.dp))
         TrackText(t, Modifier.weight(1f).padding(horizontal = 12.dp), if (active) Accent else Ink)
         Column(horizontalAlignment = Alignment.End) {
             Text(t.formatTag, style = Figures, color = Subtle)
@@ -218,6 +210,32 @@ private fun Tabs(labels: List<String>, current: String, onSelect: (String) -> Un
                 Text(label, color = if (active) Accent else Subtle)
                 Box(Modifier.padding(top = 4.dp).width(20.dp).height(2.dp)
                     .background(if (active) Accent else androidx.compose.ui.graphics.Color.Transparent))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Highlights(rows: List<LocalTrack>, play: (LocalTrack, List<LocalTrack>) -> Unit) {
+    val count = minOf(rows.size, 8)
+    val pager = rememberPagerState { count }
+    HorizontalPager(pager, Modifier.fillMaxWidth().heightIn(max = 288.dp).aspectRatio(1.55f),
+        pageSpacing = 12.dp, key = { rows[it].key }) { index ->
+        val track = rows[index]
+        Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) { play(track, rows) }) {
+            Cover(artwork(track, 640), Modifier.fillMaxSize())
+            Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+                Color.Black.copy(.67f), Color.Black.copy(.16f), Color.Black.copy(.9f)))).padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Недавно добавлены", color = Ink, fontSize = 14.sp, modifier = Modifier.weight(1f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${index + 1} / $count", color = Ink, style = Figures)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(track.title, style = Display.copy(fontSize = 24.sp, lineHeight = 30.sp), color = Ink,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(track.artist, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

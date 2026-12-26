@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -33,7 +34,7 @@ import com.overdose.player.ui.theme.*
 
 internal enum class Page(val title: String, val icon: ImageVector) {
     Home("Главная", Icons.Rounded.Home),
-    Library("Музыка", Icons.Rounded.LibraryMusic),
+    Library("Фонотека", Icons.Rounded.LibraryMusic),
     Search("Поиск", Icons.Rounded.Search),
     Settings("Настройки", Icons.Rounded.Settings)
 }
@@ -80,7 +81,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
     }
     OverdoseTheme(state.amoled, color) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.safeDrawing).imePadding(), contentAlignment = Alignment.TopCenter) {
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).imePadding(), contentAlignment = Alignment.TopCenter) {
             SharedTransitionLayout(Modifier.widthIn(max = 1100.dp).fillMaxSize()) {
                 AnimatedContent(expanded && track != null, transitionSpec = {
                     (fadeIn(tween(190)) + slideInVertically(tween(250)) { if (targetState) it / 10 else 0 })
@@ -91,7 +92,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
                     if (full && track != null) {
                         PlayerScreen(state, track, viewModel, art, cover, { expanded = false }, open)
                     } else {
-                        Column(Modifier.fillMaxSize()) {
+                        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))) {
                             Box(Modifier.weight(1f)) {
                                 AnimatedContent(page, transitionSpec = {
                                     fadeIn(tween(160)).togetherWith(fadeOut(tween(100)))
@@ -119,7 +120,8 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
         sheet?.let { active ->
             ModalBottomSheet(onDismissRequest = { sheet = null },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = Panel, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 4.dp)) {
+                scrimColor = Color.Black.copy(alpha = .74f),
+                containerColor = Panel, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
                 Panels(active, state, viewModel, selected, play, { sheet = it })
             }
         }
@@ -128,15 +130,17 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
 
 @Composable
 private fun Navigation(page: Page, navigate: (Page) -> Unit) {
+    val fontScale = LocalDensity.current.fontScale
     Row(Modifier.fillMaxWidth()) {
         Page.entries.forEach { entry ->
             val active = page == entry
             val color by animateColorAsState(if (active) Accent else Muted, label = "Вкладка")
             Column(Modifier.weight(1f).semantics { selected = active }
-                .clickable(role = Role.Tab) { navigate(entry) }.padding(vertical = 8.dp),
+                .clickable(role = Role.Tab) { navigate(entry) }.padding(vertical = if (fontScale > 1.4f) 12.dp else 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(entry.icon, null, tint = color)
-                Text(entry.title, color = color, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(entry.icon, if (fontScale > 1.4f) entry.title else null, tint = color)
+                if (fontScale <= 1.4f) Text(entry.title, color = color,
+                    fontSize = if (fontScale > 1.15f) 11.sp else 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -145,42 +149,22 @@ private fun Navigation(page: Page, navigate: (Page) -> Unit) {
 @Composable
 internal fun artwork(track: LocalTrack?, px: Int): ArtworkData? {
     val context = LocalContext.current.applicationContext
-    return key(track?.key, track?.modified, px) {
+    return key(track?.key, track?.modified, track?.title, px) {
         val art by produceState<ArtworkData?>(null) {
-            if (track != null && track.contentUri != android.net.Uri.EMPTY)
-                value = AlbumArtLoader.load(context, track, px)
+            if (track != null) {
+                val embedded = if (track.contentUri != android.net.Uri.EMPTY)
+                    AlbumArtLoader.load(context, track, px) else null
+                value = embedded ?: AlbumArtLoader.illustration(context, track.title, px)
+            }
         }
         art
     }
 }
 
 @Composable
-internal fun Cover(art: ArtworkData?, modifier: Modifier, seed: String = "") {
-    Box(modifier.clip(RoundedCornerShape(4.dp)).background(Raised), contentAlignment = Alignment.Center) {
+internal fun Cover(art: ArtworkData?, modifier: Modifier) {
+    Box(modifier.clip(RoundedCornerShape(6.dp)).background(Raised)) {
         if (art != null) Image(art.bitmap.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else {
-            val accent = Accent
-            Canvas(Modifier.fillMaxSize()) {
-                // A cropped vinyl label, with a different pressing for each title.
-                val variant = Math.floorMod(seed.hashCode(), 7)
-                val r = size.minDimension * .56f
-                val axis = center.copy(x = size.width * (.32f + variant * .06f))
-                drawCircle(Graphite, r, axis)
-                repeat(6) { groove ->
-                    drawCircle(Raised, r * (.46f + groove * .085f), axis,
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(r * .012f))
-                }
-                drawCircle(accent, r * .34f, axis)
-                drawCircle(Graphite, r * .06f, axis)
-                drawPath(androidx.compose.ui.graphics.Path().apply {
-                    moveTo(0f, size.height * (.64f + variant * .045f))
-                    lineTo(size.width, size.height * (.94f - variant * .045f))
-                    lineTo(size.width, size.height)
-                    lineTo(0f, size.height)
-                    close()
-                }, accent.copy(alpha = .8f))
-            }
-        }
     }
 }
 

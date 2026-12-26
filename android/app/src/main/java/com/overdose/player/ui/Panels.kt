@@ -3,6 +3,12 @@
 package com.overdose.player.ui
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import com.overdose.player.R
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material.icons.Icons
@@ -40,9 +46,9 @@ internal fun Settings(s: PlayerUiState, player: PlayerController, open: (Sheet) 
         Action(Icons.Rounded.Speed, "Скорость", "${s.playbackSpeed}×") { open(Sheet.Speed) }
         Action(Icons.Rounded.Headphones, "Аудиотракт", s.outputDeviceName) { open(Sheet.Signal) }
         SectionTitle("Оформление")
-        Toggle("Чёрный фон AMOLED", s.amoled) { player.setAppearance(it, s.reactive, s.dynamicColor) }
+        ThemeChoice(s.amoled) { player.setAppearance(it, s.reactive, s.dynamicColor) }
         Toggle("Цвет обложки", s.dynamicColor) { player.setAppearance(s.amoled, s.reactive, it) }
-        Toggle("Реакция на уровень PCM", s.reactive) { player.setAppearance(s.amoled, it, s.dynamicColor) }
+        Toggle("Круговая волна PCM", s.reactive) { player.setAppearance(s.amoled, it, s.dynamicColor) }
         SectionTitle("Медиатека")
         Action(Icons.Rounded.FolderOpen, "Открыть файл", click = pick)
         Action(Icons.Rounded.Refresh, if (s.permissionGranted) "Обновить медиатеку" else "Разрешить доступ",
@@ -50,6 +56,47 @@ internal fun Settings(s: PlayerUiState, player: PlayerController, open: (Sheet) 
             if (s.permissionGranted) player::refreshLibrary else permission)
         Text("Сетевой поиск текста отправляет LRCLIB название и имя артиста только по вашему запросу.",
             Modifier.padding(vertical = 16.dp), color = Subtle, fontSize = 14.sp)
+        FontLicenses()
+    }
+}
+
+@Composable
+private fun ThemeChoice(black: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 12.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        listOf("Прилив", "OLED").forEachIndexed { index, name ->
+            val selected = black == (index == 1)
+            val shape = RoundedCornerShape(8.dp)
+            Row(Modifier.weight(1f).background(if (index == 1) Color.Black else Graphite, shape)
+                .border(1.dp, if (selected) Accent else Muted.copy(.5f), shape)
+                .selectable(selected, role = Role.RadioButton) { change(index == 1) }
+                .heightIn(min = 52.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(name, Modifier.weight(1f), color = Ink)
+                if (selected) Icon(Icons.Rounded.Check, null, tint = Accent, modifier = Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FontLicenses() {
+    var visible by rememberSaveable { mutableStateOf(false) }
+    TextButton(onClick = { visible = true }) { Text("Лицензии шрифтов") }
+    if (visible) {
+        val resources = LocalContext.current.resources
+        var license by remember(resources) { mutableStateOf("") }
+        LaunchedEffect(resources) {
+            license = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                listOf(R.raw.unbounded_license, R.raw.manrope_license).joinToString("\n\n") {
+                    resources.openRawResource(it).bufferedReader().use { reader -> reader.readText() }
+                }
+            }
+        }
+        AlertDialog(onDismissRequest = { visible = false },
+            title = { Text("Unbounded и Manrope") },
+            text = { Text(license, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { visible = false }) { Text("Закрыть") } })
     }
 }
 
@@ -198,6 +245,9 @@ private fun Signal(s: PlayerUiState, player: PlayerController) {
 private fun Equalizer(s: PlayerUiState, player: PlayerController) {
     Text("Эквалайзер", style = Heading, color = Ink)
     Toggle("Обработка сигнала", s.eqEnabled) { player.equalizer(it, s.preamp, s.bands) }
+    EqualizerCurve(s.bands, s.eqEnabled) { index, gain ->
+        player.equalizer(true, s.preamp, s.bands.toMutableList().apply { set(index, gain) })
+    }
     Text("При усилении полос уменьшите предусиление, чтобы сохранить запас по уровню.",
         color = Subtle, fontSize = 14.sp)
     Fader("Вход", s.preamp, -18f..0f, "${s.preamp.toInt()} дБ") {
@@ -227,8 +277,7 @@ private fun Fader(name: String, value: Float, range: ClosedFloatingPointRange<Fl
                     drawLine(Muted, Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())
                     drawLine(accent, Offset(start, center.y), Offset(x, center.y), 4.dp.toPx())
                     drawLine(Subtle, Offset(start, center.y - 5.dp.toPx()), Offset(start, center.y + 5.dp.toPx()), 1.dp.toPx())
-                    drawLine(accent, Offset(x + 2.dp.toPx(), 4.dp.toPx()),
-                        Offset(x - 2.dp.toPx(), size.height - 4.dp.toPx()), 4.dp.toPx())
+                    drawCircle(accent, 6.dp.toPx(), Offset(x, center.y))
                 }
             })
         Text(number, Modifier.widthIn(min = 56.dp), style = Figures, color = Accent,
