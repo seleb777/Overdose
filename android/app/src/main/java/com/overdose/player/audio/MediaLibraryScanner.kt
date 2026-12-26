@@ -3,6 +3,7 @@ package com.overdose.player.audio
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.media.MediaMetadataRetriever
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import java.io.File
@@ -22,59 +23,61 @@ object MediaLibraryScanner {
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.DATE_MODIFIED,
             MediaStore.Audio.Media.DATA
         )
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
-        runCatching {
-            context.contentResolver.query(collection, projection, selection, null, sortOrder)?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+        val source = context.contentResolver.query(collection, projection, selection, null, sortOrder)
+        checkNotNull(source).use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+            val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            val modifiedCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
-                while (cursor.moveToNext()) {
-                    val displayName = cursor.getString(nameCol) ?: continue
-                    val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
-                    if (ext !in supportedExtensions) continue
+            while (cursor.moveToNext()) {
+                val displayName = cursor.getString(nameCol) ?: continue
+                val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+                if (ext !in supportedExtensions) continue
 
-                    val id = cursor.getLong(idCol)
-                    val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
-                        ?: displayName.substringBeforeLast('.')
-                    val artist = cursor.getString(artistCol)
-                        ?.takeIf { it.isNotBlank() && it != "<unknown>" }
-                        ?: "Неизвестный исполнитель"
-                    val album = cursor.getString(albumCol)
-                        ?.takeIf { it.isNotBlank() && it != "<unknown>" }
-                        ?: ""
-                    val duration = cursor.getLong(durCol).coerceAtLeast(0L)
-                    val directPath = cursor.getString(dataCol)
-                    val uri = ContentUris.withAppendedId(collection, id)
+                val id = cursor.getLong(idCol)
+                val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
+                    ?: displayName.substringBeforeLast('.')
+                val artist = cursor.getString(artistCol)
+                    ?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                    ?: "Неизвестный исполнитель"
+                val album = cursor.getString(albumCol)
+                    ?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                    ?: ""
+                val duration = cursor.getLong(durCol).coerceAtLeast(0L)
+                val directPath = cursor.getString(dataCol)
+                val uri = ContentUris.withAppendedId(collection, id)
 
-                    result.add(
-                        LocalTrack(
-                            id = id,
-                            title = title,
-                            artist = artist,
-                            album = album,
-                            formatTag = ext.uppercase(Locale.US),
-                            durationMs = duration,
-                            contentUri = uri,
-                            directPath = directPath
-                        )
+                result.add(
+                    LocalTrack(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        formatTag = ext.uppercase(Locale.US),
+                        durationMs = duration,
+                        contentUri = uri,
+                        directPath = directPath,
+                        modified = cursor.getLong(modifiedCol)
                     )
-                }
+                )
             }
         }
         return result
     }
 
     fun buildTrackFromPickedUri(context: Context, uri: Uri): LocalTrack {
-        var displayName = "Выбранный трек.flac"
+        var displayName = "Выбранный трек"
         runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
@@ -85,17 +88,40 @@ object MediaLibraryScanner {
                 }
             }
         }
-        val ext = displayName.substringAfterLast('.', "wav").uppercase(Locale.US)
-        val title = displayName.substringBeforeLast('.')
+        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US).takeIf { it in supportedExtensions }?.uppercase(Locale.US) ?: "Аудио"
+        val mediaId = runCatching {
+            if (android.os.Build.VERSION.SDK_INT < 29) {
+                val document = android.provider.DocumentsContract.getDocumentId(uri)
+                return@runCatching if (uri.authority == "com.android.providers.media.documents" &&
+                    document.startsWith("audio:")) document.substringAfter(":").toLongOrNull() else null
+            }
+            val media = MediaStore.getMediaUri(context, uri) ?: return@runCatching null
+            ContentUris.parseId(media).takeIf { it >= 0 }
+        }.getOrNull()
+        val key = mediaId?.let {
+            ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, it)
+        } ?: uri
+        var title = displayName.substringBeforeLast('.')
+        var artist = "Локальный файл"
+        var album = ""
+        var duration = 0L
+        runCatching {
+            val reader = MediaMetadataRetriever()
+            try {
+                reader.setDataSource(context, uri)
+                fun tag(id: Int) = reader.extractMetadata(id)?.takeIf(String::isNotBlank)
+                title = tag(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: title
+                artist = tag(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: artist
+                album = tag(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
+                duration = tag(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } finally {
+                reader.release()
+            }
+        }
         return LocalTrack(
-            id = uri.hashCode().toLong(),
-            title = title,
-            artist = "Локальный файл",
-            album = "",
-            formatTag = ext,
-            durationMs = 0L,
-            contentUri = uri,
-            directPath = null
+            id = mediaId ?: (java.util.UUID.nameUUIDFromBytes(uri.toString().toByteArray()).mostSignificantBits or Long.MIN_VALUE),
+            title = title, artist = artist, album = album, formatTag = ext,
+            durationMs = duration.coerceAtLeast(0L), contentUri = uri, key = key.toString()
         )
     }
 
@@ -112,23 +138,17 @@ object MediaLibraryScanner {
             }
         }
 
-        val ext = track.formatTag.lowercase(Locale.US).ifBlank { "wav" }
-        val cacheDir = File(context.cacheDir, "playback_stage").apply { mkdirs() }
-        // Keep only recent staged files without colliding with currently decoding track
-        cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
-        val safeId = track.id.toString().replace('-', 'n')
-        val outFile = File(cacheDir, "track_${safeId}.$ext")
-        if (outFile.exists() && outFile.length() > 0L) {
-            return outFile.absolutePath
-        }
-
-        return runCatching {
+        val dir = File(context.cacheDir, "playback_stage").apply { mkdirs() }
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
+        val tmp = File.createTempFile("audio", ".part", dir)
+        val dest = File(dir, "track_${track.id}.pcm-source")
+        return try {
             context.contentResolver.openInputStream(track.contentUri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    input.copyTo(output, bufferSize = 65536)
-                }
+                FileOutputStream(tmp).use { output -> input.copyTo(output, bufferSize = 65536) }
             } ?: return null
-            outFile.absolutePath
-        }.getOrNull()
+            if (tmp.length() > 0 && tmp.renameTo(dest)) dest.absolutePath else null
+        } finally {
+            tmp.delete()
+        }
     }
 }

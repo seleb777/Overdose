@@ -2,6 +2,7 @@ set(OVERDOSE_CORE_SOURCES
     src/miniaudio_impl.c
     src/audio_decoder.cpp
     src/resampler.cpp
+    src/equalizer.cpp
     src/stem_mixer.cpp
     src/stem_separator.cpp
     src/audio_engine.cpp

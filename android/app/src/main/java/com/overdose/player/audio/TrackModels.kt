@@ -11,7 +11,10 @@ data class LocalTrack(
     val formatTag: String,
     val durationMs: Long,
     val contentUri: Uri,
-    val directPath: String? = null
+    val directPath: String? = null,
+    val modified: Long = 0,
+    // Keep the granted SAF URI for reading, use the MediaStore identity for membership.
+    val key: String = contentUri.toString()
 )
 
 data class StemChannelState(
@@ -49,6 +52,17 @@ data class LyricsState(
 
 data class PlayerUiState(
     val tracks: List<LocalTrack> = emptyList(),
+    val favorites: Set<String> = emptySet(),
+    val playlists: Map<String, List<String>> = emptyMap(),
+    val queue: List<LocalTrack> = emptyList(),
+    val scanning: Boolean = false,
+    val amoled: Boolean = false,
+    val reactive: Boolean = false,
+    val dynamicColor: Boolean = true,
+    val eqEnabled: Boolean = false,
+    val preamp: Float = 0f,
+    val bands: List<Float> = List(5) { 0f },
+    val stemsReady: Boolean = false,
     val searchQuery: String = "",
     val selectedFormatFilter: String = "Все",
     val currentTrack: LocalTrack? = null,
@@ -60,7 +74,7 @@ data class PlayerUiState(
     val outputSampleRate: Int = 48000,
     val hasSoxBackend: Boolean = false,
     val hasNeonSimd: Boolean = false,
-    val outputDeviceName: String = "Oboe AAudio",
+    val outputDeviceName: String = "Выход закрыт",
     val exclusiveMode: Boolean = false,
     val playbackSpeed: Float = 1.0f,
     val preservePitch: Boolean = true,
@@ -73,7 +87,7 @@ data class PlayerUiState(
     val isDownloadingModel: Boolean = false,
     val modelDownloadProgress: Float = 0f,
     val modelDownloadLabel: String = "",
-    val activePreset: StemPresetUi = StemPresetUi.ORIGINAL,
+    val activePreset: StemPresetUi? = StemPresetUi.ORIGINAL,
     val stems: List<StemChannelState> = defaultStems(),
     val lyrics: LyricsState = LyricsState(),
     val statusMessage: String? = null,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "overdose/audio_decoder.hpp"
+#include "overdose/equalizer.hpp"
 #include "overdose/resampler.hpp"
 #include "overdose/stem_mixer.hpp"
 #include "overdose/stem_separator.hpp"
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
 #include <vector>
 
 namespace overdose {
@@ -27,7 +29,6 @@ public:
     void setOutputSampleRate(std::uint32_t sampleRate) noexcept;
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
-    /// Starts playback in < 30 ms using ~3 MB RAM instead of decoding the entire track upfront.
     Result loadTrack(const std::filesystem::path& filePath);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
@@ -63,6 +64,9 @@ public:
     void stop() noexcept;
     void seekFrame(std::size_t frameIndex) noexcept;
 
+    void configureEq(bool enabled, float preamp, Equalizer::Gains gains) noexcept;
+    float peak() const noexcept { return peak_.load(std::memory_order_relaxed); }
+    bool streamFailed() const noexcept { return streamFailed_.load(); }
     void setPlaybackSpeed(float speed) noexcept;
     [[nodiscard]] float playbackSpeed() const noexcept { return playbackSpeed_.load(std::memory_order_acquire); }
 
@@ -103,10 +107,10 @@ private:
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 
     static constexpr std::size_t kRingCapacityFrames = 131072; // ~2.73s @ 48 kHz (1 MB stereo float32)
-    static constexpr std::size_t kWorkWindowFrames = 16384;    // Working window for variable-speed OLA in streaming mode
+    static constexpr std::size_t kWorkWindowFrames = 65536;    // Working window for variable-speed OLA in streaming mode
 
     std::atomic<std::uint32_t> outputSampleRate_;
-    std::uint16_t outputChannels_ = 2;
+    std::atomic<std::uint16_t> outputChannels_{2};
     std::atomic<std::uint32_t> sourceSampleRate_{0};
 
     mutable std::mutex dataMutex_;
@@ -116,6 +120,9 @@ private:
 
     // Background streaming decoder state
     std::thread streamThread_;
+    std::condition_variable feederWake_;
+    std::mutex feederMutex_;
+    void wakeFeeder() noexcept;
     std::atomic<bool> streamStopFlag_{false};
     std::atomic<bool> streamingActive_{false};
     std::atomic<bool> streamEof_{false};
@@ -143,6 +150,9 @@ private:
 
     Resampler resampler_;
     StemMixer stemMixer_;
+    Equalizer equalizer_;
+    std::atomic<float> peak_{0};
+    std::atomic<bool> streamFailed_{false};
 
     std::atomic<PlaybackState> state_{PlaybackState::Stopped};
     std::atomic<bool> stemModeActive_{false};

@@ -33,6 +33,7 @@ void StemMixer::setGain(StemId stem, float gain) noexcept {
     if (idx >= kStemCount) {
         return;
     }
+    if (!std::isfinite(gain)) return;
     const float clamped = std::clamp(gain, 0.0f, 2.0f);
     controls_[idx].gain.store(clamped, std::memory_order_release);
 }
@@ -131,7 +132,7 @@ float StemMixer::effectiveGain(StemId stem) const noexcept {
     if (anySolo && !solo) {
         return 0.0f;
     }
-    if (muted && !solo) {
+    if (muted) {
         return 0.0f;
     }
     return controls_[idx].gain.load(std::memory_order_acquire);

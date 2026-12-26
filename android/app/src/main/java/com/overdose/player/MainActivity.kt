@@ -8,14 +8,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import com.overdose.player.ui.OverdoseApp
-import com.overdose.player.ui.PlayerViewModel
-import com.overdose.player.ui.theme.OverdoseTheme
 
 class MainActivity : ComponentActivity() {
-    private val viewModel: PlayerViewModel by viewModels()
+    private val viewModel get() = (application as OverdoseApplication).player
 
     private val audioPermission: String
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -36,26 +33,32 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setVisible(true, android.animation.ValueAnimator.areAnimatorsEnabled())
+        viewModel.onPermissionUpdated(ContextCompat.checkSelfPermission(this, audioPermission) == PackageManager.PERMISSION_GRANTED)
+    }
+
+    override fun onStop() {
+        viewModel.setVisible(false)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-
-        val alreadyGranted = ContextCompat.checkSelfPermission(this, audioPermission) ==
-            PackageManager.PERMISSION_GRANTED
-        viewModel.onPermissionUpdated(alreadyGranted)
+        enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
 
         setContent {
-            OverdoseTheme {
-                OverdoseApp(
-                    viewModel = viewModel,
-                    onRequestAudioPermission = {
-                        requestPermissionLauncher.launch(audioPermission)
-                    },
-                    onPickAudioFile = {
-                        openAudioDocumentLauncher.launch(arrayOf("audio/*"))
-                    }
-                )
-            }
+            OverdoseApp(
+                viewModel = viewModel,
+                onRequestAudioPermission = {
+                    requestPermissionLauncher.launch(audioPermission)
+                },
+                onPickAudioFile = {
+                    openAudioDocumentLauncher.launch(arrayOf("audio/*"))
+                }
+            )
         }
     }
 }

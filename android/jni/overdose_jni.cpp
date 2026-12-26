@@ -56,6 +56,36 @@ overdose::AudioBuffer buildDemoStem(std::uint32_t sampleRate, double seconds, do
 
 extern "C" {
 
+JNIEXPORT void JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeConfigureEq(
+    JNIEnv* env, jobject, jlong handle, jboolean enabled, jfloat preamp, jfloatArray bands
+) {
+    auto* session = fromHandle(handle);
+    if (!session || !bands || env->GetArrayLength(bands) != 5) return;
+    overdose::Equalizer::Gains gains{};
+    env->GetFloatArrayRegion(bands, 0, 5, gains.data());
+    session->engine.configureEq(enabled, preamp, gains);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativePeak(JNIEnv*, jobject, jlong handle) {
+    auto* s = fromHandle(handle);
+    return s ? s->engine.peak() : 0;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeFailed(JNIEnv*, jobject, jlong handle) {
+    auto* s = fromHandle(handle);
+    return s && s->engine.streamFailed();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_overdose_player_audio_OverdoseNative_nativeRunning(JNIEnv*, jobject, jlong handle) {
+    auto* s = fromHandle(handle);
+    return s && s->output.isRunning();
+}
+
+
 JNIEXPORT jlong JNICALL
 Java_com_overdose_player_audio_OverdoseNative_nativeCreate(JNIEnv*, jobject, jint sampleRate) {
     auto* session = new OverdoseAndroidSession(static_cast<std::uint32_t>(sampleRate));
@@ -101,14 +131,16 @@ Java_com_overdose_player_audio_OverdoseNative_nativeStopOutput(JNIEnv*, jobject,
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobject, jlong handle, jstring path) {
+Java_com_overdose_player_audio_OverdoseNative_nativeLoadTrack(JNIEnv* env, jobject, jlong handle, jstring path) try {
     auto* session = fromHandle(handle);
     if (session == nullptr || path == nullptr) return JNI_FALSE;
     return session->engine.loadTrack(jstringToStd(env, path)).ok ? JNI_TRUE : JNI_FALSE;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT jfloatArray JNICALL
-Java_com_overdose_player_audio_OverdoseNative_nativeExtractWaveform(JNIEnv* env, jobject, jstring path, jint barCount) {
+Java_com_overdose_player_audio_OverdoseNative_nativeExtractWaveform(JNIEnv* env, jobject, jstring path, jint barCount) try {
     if (path == nullptr || barCount <= 0) {
         return env->NewFloatArray(0);
     }
@@ -126,6 +158,8 @@ Java_com_overdose_player_audio_OverdoseNative_nativeExtractWaveform(JNIEnv* env,
         env->SetFloatArrayRegion(out, 0, static_cast<jsize>(peaks.size()), peaks.data());
     }
     return out;
+} catch (const std::exception&) {
+    return nullptr;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -136,7 +170,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeSeparateLoadedTrack(
     jint qualityTier,
     jstring cacheDir,
     jstring trackKey
-) {
+) try {
     auto* session = fromHandle(handle);
     if (session == nullptr) return JNI_FALSE;
 
@@ -157,15 +191,19 @@ Java_com_overdose_player_audio_OverdoseNative_nativeSeparateLoadedTrack(
         session->separationProgress.store(1.0f, std::memory_order_release);
     }
     return res.ok ? JNI_TRUE : JNI_FALSE;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_overdose_player_audio_OverdoseNative_nativePrepareAiMix(JNIEnv* env, jobject, jlong handle, jstring path) {
+Java_com_overdose_player_audio_OverdoseNative_nativePrepareAiMix(JNIEnv* env, jobject, jlong handle, jstring path) try {
     auto* session = fromHandle(handle);
     if (session == nullptr || path == nullptr) return 0;
     std::size_t totalFrames = 0;
     const auto res = session->engine.prepareAiMix44100(jstringToStd(env, path), totalFrames);
     return res.ok ? static_cast<jlong>(totalFrames) : 0;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -179,6 +217,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeReadAiChunkPlanar(
 ) {
     auto* session = fromHandle(handle);
     if (session == nullptr || outPlanar == nullptr || startFrame < 0 || chunkFrames <= 0) return JNI_FALSE;
+    if (chunkFrames > env->GetArrayLength(outPlanar) / 2) return JNI_FALSE;
     jfloat* ptr = env->GetFloatArrayElements(outPlanar, nullptr);
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.readAiChunkPlanar(
@@ -204,6 +243,8 @@ Java_com_overdose_player_audio_OverdoseNative_nativeAccumulateAiChunkPlanar(
     if (session == nullptr || stemsPlanar == nullptr || startFrame < 0 || chunkFrames <= 0 || overlapFrames < 0) {
         return JNI_FALSE;
     }
+    if (chunkFrames > env->GetArrayLength(stemsPlanar) / 8 || overlapFrames > chunkFrames)
+        return JNI_FALSE;
     jfloat* ptr = env->GetFloatArrayElements(stemsPlanar, nullptr);
     if (ptr == nullptr) return JNI_FALSE;
     const bool ok = session->engine.accumulateAiChunkPlanar(
@@ -223,11 +264,13 @@ Java_com_overdose_player_audio_OverdoseNative_nativeFinalizeAiStems(
     jlong handle,
     jstring cacheDir,
     jstring trackKey
-) {
+) try {
     auto* session = fromHandle(handle);
     if (session == nullptr) return JNI_FALSE;
     return session->engine.finalizeAiStems(jstringToStd(env, cacheDir), jstringToStd(env, trackKey)).ok
         ? JNI_TRUE : JNI_FALSE;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -237,11 +280,13 @@ Java_com_overdose_player_audio_OverdoseNative_nativeLoadCachedAiStems(
     jlong handle,
     jstring cacheDir,
     jstring trackKey
-) {
+) try {
     auto* session = fromHandle(handle);
     if (session == nullptr) return JNI_FALSE;
     return session->engine.loadCachedAiStems(jstringToStd(env, cacheDir), jstringToStd(env, trackKey)).ok
         ? JNI_TRUE : JNI_FALSE;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT void JNICALL
@@ -258,7 +303,7 @@ Java_com_overdose_player_audio_OverdoseNative_nativeGetSeparationProgress(JNIEnv
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_overdose_player_audio_OverdoseNative_nativeLoadDemoStems(JNIEnv*, jobject, jlong handle) {
+Java_com_overdose_player_audio_OverdoseNative_nativeLoadDemoStems(JNIEnv*, jobject, jlong handle) try {
     auto* session = fromHandle(handle);
     if (session == nullptr) return JNI_FALSE;
     overdose::StemPack pack;
@@ -269,7 +314,11 @@ Java_com_overdose_player_audio_OverdoseNative_nativeLoadDemoStems(JNIEnv*, jobje
     pack.stems[static_cast<std::size_t>(overdose::StemId::Bass)]   = buildDemoStem(sr, 8.0, 65.41,  0.28f, false);
     pack.stems[static_cast<std::size_t>(overdose::StemId::Other)]  = buildDemoStem(sr, 8.0, 329.63, 0.18f, false);
     pack.ready = true;
+    // A standalone demo must not inherit the stream cursor or its bypass source.
+    if (!session->engine.loadBuffer(pack.stems[0]).ok) return JNI_FALSE;
     return session->engine.loadStemPack(std::move(pack)).ok ? JNI_TRUE : JNI_FALSE;
+} catch (const std::exception&) {
+    return 0;
 }
 
 JNIEXPORT void JNICALL

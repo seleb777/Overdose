@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 
 namespace overdose {
@@ -60,6 +61,9 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
         return Result::failure("Invalid WAV header (expected RIFF/WAVE)");
     }
 
+    std::error_code ec;
+    const auto fileSize = std::filesystem::file_size(path, ec);
+    if (ec) return Result::failure("Cannot determine WAV size");
     bool hasFmt = false;
     bool hasData = false;
     std::uint16_t audioFormat = 0;
@@ -75,8 +79,12 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
         }
         const std::uint32_t chunkSize = readU32LE(chunkHeader + 4);
 
+        const auto offset = static_cast<std::uintmax_t>(file.tellg());
+        if (offset > fileSize || chunkSize > fileSize - offset)
+            return Result::failure("Truncated WAV chunk");
+
         if (std::memcmp(chunkHeader, "fmt ", 4) == 0) {
-            if (chunkSize < 16) {
+            if (chunkSize < 16 || chunkSize > 65536) {
                 return Result::failure("Invalid WAV fmt chunk size");
             }
             std::vector<std::uint8_t> fmt(chunkSize);
@@ -119,7 +127,7 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
     }
 
     const std::size_t bytesPerSample = bitsPerSample / 8u;
-    if (bytesPerSample == 0 || (rawData.size() % bytesPerSample) != 0) {
+    if (bytesPerSample == 0 || rawData.empty() || (rawData.size() % (bytesPerSample * channels)) != 0) {
         return Result::failure("Invalid WAV sample bit depth or alignment");
     }
 
@@ -209,10 +217,9 @@ Result AudioDecoder::writeWavFile(const std::filesystem::path& path, const Audio
     return Result::success();
 }
 
-Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& outBuffer) {
-    // Keep sampleRate = 0 and channels = 0 so miniaudio preserves native source format
+Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& outBuffer, unsigned requestedChannels) {
     // and leaves high-precision resampling strictly to Overdose's libsoxr pipeline.
-    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, requestedChannels, 0);
     ma_decoder decoder{};
 
 #ifdef _WIN32
@@ -226,11 +233,11 @@ Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& 
                                std::to_string(static_cast<int>(initRes)) + ")");
     }
 
+    std::unique_ptr<ma_decoder, decltype(&ma_decoder_uninit)> guard(&decoder, ma_decoder_uninit);
     const std::uint32_t channels = decoder.outputChannels;
     const std::uint32_t sampleRate = decoder.outputSampleRate;
 
     if (channels == 0 || sampleRate == 0) {
-        ma_decoder_uninit(&decoder);
         return Result::failure("Decoded audio file has invalid format (0 channels or 0 Hz)");
     }
 
@@ -241,7 +248,7 @@ Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& 
 
     ma_uint64 totalLengthHint = 0;
     if (ma_decoder_get_length_in_pcm_frames(&decoder, &totalLengthHint) == MA_SUCCESS && totalLengthHint > 0) {
-        outBuffer.samples.reserve(static_cast<std::size_t>(totalLengthHint) * channels);
+        outBuffer.samples.reserve(static_cast<std::size_t>(std::min<ma_uint64>(totalLengthHint, 1u << 20)) * channels);
     }
 
     constexpr ma_uint64 kChunkFrames = 8192;
@@ -254,17 +261,15 @@ Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& 
             const std::size_t sampleCount = static_cast<std::size_t>(framesRead) * channels;
             outBuffer.samples.insert(outBuffer.samples.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(sampleCount));
         }
-        if (readRes == MA_AT_END || framesRead == 0) {
+        if (readRes == MA_AT_END || (readRes == MA_SUCCESS && !framesRead)) {
             break;
         }
         if (readRes != MA_SUCCESS) {
-            ma_decoder_uninit(&decoder);
             return Result::failure("Error while decoding PCM frames (ma_result=" +
                                    std::to_string(static_cast<int>(readRes)) + ")");
         }
     }
 
-    ma_decoder_uninit(&decoder);
 
     if (outBuffer.empty()) {
         return Result::failure("Decoded audio file contains 0 PCM frames: " + path.string());
@@ -295,17 +300,16 @@ Result AudioDecoder::extractWaveformPeaks(
         return Result::failure("Failed to open audio file for waveform extraction: " + path.string());
     }
 
+    std::unique_ptr<ma_decoder, decltype(&ma_decoder_uninit)> guard(&decoder, ma_decoder_uninit);
     const std::uint32_t channels = decoder.outputChannels;
     if (channels == 0) {
-        ma_decoder_uninit(&decoder);
         return Result::failure("Invalid channel count (0) during waveform extraction");
     }
 
     ma_uint64 totalFrames = 0;
     if (ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames) != MA_SUCCESS || totalFrames == 0) {
-        ma_decoder_uninit(&decoder);
-        outPeaks.assign(barCount, 0.35f);
-        return Result::success();
+        outPeaks.clear();
+        return Result::failure("Unknown duration");
     }
 
     outPeaks.assign(barCount, 0.0f);
@@ -338,15 +342,15 @@ Result AudioDecoder::extractWaveformPeaks(
             }
             frameCursor += framesRead;
         }
-        if (readRes == MA_AT_END || framesRead == 0) {
+        if (readRes == MA_AT_END || (readRes == MA_SUCCESS && !framesRead)) {
             break;
         }
         if (readRes != MA_SUCCESS) {
-            break;
+            outPeaks.clear();
+            return Result::failure("PCM read error");
         }
     }
 
-    ma_decoder_uninit(&decoder);
 
     float maxVal = 0.0f;
     for (std::size_t i = 0; i < barCount; ++i) {
@@ -361,7 +365,7 @@ Result AudioDecoder::extractWaveformPeaks(
             p = std::clamp(0.08f + 0.92f * (p / maxVal), 0.08f, 1.0f);
         }
     } else {
-        outPeaks.assign(barCount, 0.12f);
+        outPeaks.assign(barCount, 0.0f);
     }
 
     return Result::success();

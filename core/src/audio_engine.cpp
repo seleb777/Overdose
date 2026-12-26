@@ -35,7 +35,7 @@ inline float hannWindow(double phase01) noexcept {
 }
 
 ma_result openMiniaudioDecoder(const std::filesystem::path& path, ma_decoder& decoder) {
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
 #ifdef _WIN32
     return ma_decoder_init_file_w(path.c_str(), &cfg, &decoder);
 #else
@@ -78,7 +78,7 @@ void AudioEngine::ringClear() noexcept {
 
 std::size_t AudioEngine::ringAvailableReadFrames() const noexcept {
     const std::size_t w = ringWriteFrame_.load(std::memory_order_acquire);
-    const std::size_t r = ringReadFrame_.load(std::memory_order_relaxed);
+    const std::size_t r = ringReadFrame_.load(std::memory_order_acquire);
     return (w >= r) ? (w - r) : (kRingCapacityFrames - r + w);
 }
 
@@ -122,7 +122,7 @@ std::size_t AudioEngine::ringReadFrames(float* dst, std::size_t frames) noexcept
         return 0;
     }
 
-    const std::size_t r = ringReadFrame_.load(std::memory_order_relaxed);
+    const std::size_t r = ringReadFrame_.load(std::memory_order_acquire);
     const std::size_t first = std::min(toRead, kRingCapacityFrames - r);
     const std::size_t second = toRead - first;
 
@@ -143,8 +143,14 @@ std::size_t AudioEngine::ringReadFrames(float* dst, std::size_t frames) noexcept
     return toRead;
 }
 
+void AudioEngine::wakeFeeder() noexcept {
+    std::lock_guard lock(feederMutex_);
+    feederWake_.notify_one();
+}
+
 void AudioEngine::stopStreamThread() noexcept {
     streamStopFlag_.store(true, std::memory_order_release);
+    wakeFeeder();
     if (streamThread_.joinable()) {
         streamThread_.join();
     }
@@ -154,6 +160,12 @@ void AudioEngine::stopStreamThread() noexcept {
 void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels) {
     ma_decoder decoder{};
     if (openMiniaudioDecoder(path, decoder) != MA_SUCCESS) {
+        streamFailed_ = true;
+        return;
+    }
+    if (decoder.outputChannels != channels || decoder.outputSampleRate < 8000 || decoder.outputSampleRate > 768000) {
+        ma_decoder_uninit(&decoder);
+        streamFailed_ = true;
         streamEof_.store(true, std::memory_order_release);
         return;
     }
@@ -166,7 +178,7 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
     if (needResample) {
         soxr_error_t err = nullptr;
         const soxr_io_spec_t ioSpec = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
-        const soxr_quality_spec_t qSpec = soxr_quality_spec(SOXR_HQ, 0);
+        const soxr_quality_spec_t qSpec = soxr_quality_spec(SOXR_VHQ, 0);
         const soxr_runtime_spec_t rSpec = soxr_runtime_spec(1);
         resampler = soxr_create(
             static_cast<double>(srcRate),
@@ -189,29 +201,50 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
 
     std::size_t pendingOffset = 0;
     std::size_t pendingFrames = 0;
+    std::size_t offset = 0, remaining = 0;
     bool decoderDone = false;
     bool flushed = false;
 
     while (!streamStopFlag_.load(std::memory_order_acquire)) {
         // Handle seeks immediately on the feeder thread so the audio callback stays wait-free!
-        if (streamSeekRequested_.exchange(false, std::memory_order_acq_rel)) {
+        if (streamSeekRequested_.load(std::memory_order_acquire)) {
             const std::size_t targetOutFrame = streamSeekTargetFrame_.load(std::memory_order_acquire);
             const ma_uint64 targetSrcFrame = needResample
                 ? static_cast<ma_uint64>(std::llround(static_cast<double>(targetOutFrame) * srcRate / targetRate))
                 : static_cast<ma_uint64>(targetOutFrame);
 
-            (void)ma_decoder_seek_to_pcm_frame(&decoder, targetSrcFrame);
+            if (ma_decoder_seek_to_pcm_frame(&decoder, targetSrcFrame) != MA_SUCCESS) {
+                streamFailed_ = true;
+                break;
+            }
 #ifdef OVERDOSE_WITH_SOXR
             if (resampler != nullptr) {
                 soxr_clear(resampler);
             }
 #endif
+            // The producer cannot reset the consumer index during a read.
+            std::lock_guard lock(dataMutex_);
+            if (streamSeekTargetFrame_.load() != targetOutFrame) continue;
             ringClear();
+            streamSeekRequested_ = false;
+            offset = remaining = 0;
             pendingOffset = 0;
             pendingFrames = 0;
             decoderDone = false;
             flushed = false;
             streamEof_.store(false, std::memory_order_release);
+        }
+
+        // No timed polling when the source has drained or the transport is idle.
+        const bool atEnd = decoderDone && flushed && !pendingFrames;
+        if (atEnd || (state() != PlaybackState::Playing && ringAvailableReadFrames() >= 8192)) {
+            if (atEnd) streamEof_.store(true, std::memory_order_release);
+            std::unique_lock lock(feederMutex_);
+            feederWake_.wait(lock, [&] {
+                return streamStopFlag_.load() || streamSeekRequested_.load() ||
+                       (!atEnd && state() == PlaybackState::Playing);
+            });
+            continue;
         }
 
         // Flush any leftover frames into the ring buffer first
@@ -225,20 +258,20 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
             }
         }
 
-        if (ringAvailableWriteFrames() < outChunkCapacity) {
+        if (ringAvailableWriteFrames() < std::min(outChunkCapacity, kRingCapacityFrames / 2)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
 
-        if (decoderDone && flushed) {
-            streamEof_.store(true, std::memory_order_release);
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-
         ma_uint64 framesRead = 0;
-        if (!decoderDone) {
+        if (!decoderDone && remaining == 0) {
             const ma_result r = ma_decoder_read_pcm_frames(&decoder, inChunk.data(), kInChunkFrames, &framesRead);
+            if (r != MA_SUCCESS && r != MA_AT_END) {
+                streamFailed_ = true;
+                break;
+            }
+            offset = 0;
+            remaining = framesRead;
             if (r == MA_AT_END || framesRead == 0) {
                 decoderDone = true;
             }
@@ -247,38 +280,20 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
         std::size_t outProduced = 0;
         if (needResample) {
 #ifdef OVERDOSE_WITH_SOXR
-            if (resampler != nullptr) {
-                std::size_t idone = 0;
-                std::size_t odone = 0;
-                if (framesRead > 0) {
-                    (void)soxr_process(
-                        resampler,
-                        inChunk.data(),
-                        static_cast<std::size_t>(framesRead),
-                        &idone,
-                        outChunk.data(),
-                        outChunkCapacity,
-                        &odone
-                    );
-                } else if (decoderDone && !flushed) {
-                    (void)soxr_process(
-                        resampler,
-                        nullptr,
-                        0,
-                        &idone,
-                        outChunk.data(),
-                        outChunkCapacity,
-                        &odone
-                    );
-                    flushed = true;
-                }
-                outProduced = odone;
-            } else {
-                outProduced = static_cast<std::size_t>(framesRead);
-                std::memcpy(outChunk.data(), inChunk.data(), outProduced * channels * sizeof(float));
-                if (decoderDone) flushed = true;
+            std::size_t consumed = 0;
+            const bool drain = decoderDone && !remaining;
+            if (!resampler || soxr_process(resampler,
+                    drain ? nullptr : inChunk.data() + offset * channels, remaining, &consumed,
+                    outChunk.data(), outChunkCapacity, &outProduced) ||
+                    (!drain && !consumed && !outProduced)) {
+                streamFailed_ = true;
+                break;
             }
+            offset += consumed;
+            remaining -= consumed;
+            flushed = drain && !outProduced;
 #else
+            remaining = 0;
             AudioBuffer tmpIn{{srcRate, channels, 32}, std::vector<float>(inChunk.begin(), inChunk.begin() + static_cast<std::ptrdiff_t>(framesRead * channels))};
             AudioBuffer tmpOut;
             if (!tmpIn.empty() && resampler_.process(tmpIn, targetRate, tmpOut).ok) {
@@ -288,6 +303,7 @@ void AudioEngine::streamThreadMain(std::filesystem::path path, std::uint32_t tar
             if (decoderDone) flushed = true;
 #endif
         } else {
+            remaining = 0;
             outProduced = static_cast<std::size_t>(framesRead);
             if (outProduced > 0) {
                 std::memcpy(outChunk.data(), inChunk.data(), outProduced * channels * sizeof(float));
@@ -325,8 +341,8 @@ Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
     (void)ma_decoder_get_length_in_pcm_frames(&probe, &srcLengthFrames);
     ma_decoder_uninit(&probe);
 
-    if (nativeRate == 0 || channels == 0) {
-        return Result::failure("Invalid audio format (0 Hz or 0 channels): " + filePath.string());
+    if (nativeRate < 8000 || nativeRate > 768000 || channels != 2) {
+        return Result::failure("Unsupported sample rate or channels: " + filePath.string());
     }
 
     stopStreamThread();
@@ -364,24 +380,35 @@ Result AudioEngine::loadTrack(const std::filesystem::path& filePath) {
         state_.store(PlaybackState::Stopped, std::memory_order_release);
     }
 
+    streamFailed_ = false;
     streamStopFlag_.store(false, std::memory_order_release);
     streamingActive_.store(true, std::memory_order_release);
-    streamThread_ = std::thread(&AudioEngine::streamThreadMain, this, filePath, targetRate, channels);
+    streamThread_ = std::thread([this, filePath, targetRate, channels] {
+        try {
+            streamThreadMain(filePath, targetRate, channels);
+        } catch (const std::exception&) {
+            streamFailed_ = true;
+        }
+    });
 
-    // Pre-buffer ~8192 frames (~170ms) so the very first play() starts instantly with zero underrun!
+    // Bound startup wait even if the decoder has not filled the prebuffer yet.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (ringAvailableReadFrames() < 8192 && !streamEof_.load(std::memory_order_acquire)) {
+    while (!streamFailed_ && ringAvailableReadFrames() < 8192 && !streamEof_.load(std::memory_order_acquire)) {
         if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
+    if (streamFailed_) {
+        stopStreamThread();
+        return Result::failure("Streaming decoder or SRC failed");
+    }
     return Result::success();
 }
 
 Result AudioEngine::loadBuffer(AudioBuffer buffer) {
-    if (buffer.empty()) {
+    if (buffer.empty() || buffer.format.channels > 8) {
         return Result::failure("Cannot load empty AudioBuffer into engine");
     }
 
@@ -399,6 +426,7 @@ Result AudioEngine::loadBuffer(AudioBuffer buffer) {
     loadedTrackPath_.clear();
     sourceSampleRate_.store(nativeRate, std::memory_order_release);
     outputChannels_ = resampled.format.channels;
+    streamFailed_ = false;
     trackBuffer_ = std::move(resampled);
     stemPack_ = {};
     stemModeActive_.store(false, std::memory_order_release);
@@ -420,15 +448,24 @@ Result AudioEngine::loadStemPack(StemPack pack) {
     const std::uint32_t targetRate = outputSampleRate_.load(std::memory_order_acquire);
     StemPack resampledPack;
     resampledPack.ready = true;
+    const auto expected = pack.frameCount();
     std::uint32_t nativeRate = pack.format.sampleRate;
     for (std::size_t i = 0; i < kStemCount; ++i) {
         if (pack.stems[i].empty()) {
             continue;
         }
+        const auto channels = pack.stems[i].format.channels;
+        if (channels > 8 || channels != pack.format.channels ||
+            pack.stems[i].frameCount() != expected || pack.stems[i].format.sampleRate != pack.format.sampleRate) {
+            return Result::failure("Inconsistent stem format");
+        }
         nativeRate = pack.stems[i].format.sampleRate;
-        Result res = resampler_.process(pack.stems[i], targetRate, resampledPack.stems[i]);
-        if (!res.ok) {
-            return res;
+        if (nativeRate == targetRate) {
+            resampledPack.stems[i] = std::move(pack.stems[i]);
+        } else {
+            auto result = resampler_.process(pack.stems[i], targetRate, resampledPack.stems[i]);
+            if (!result.ok) return result;
+            pack.stems[i] = {};
         }
         resampledPack.format = resampledPack.stems[i].format;
     }
@@ -437,6 +474,8 @@ Result AudioEngine::loadStemPack(StemPack pack) {
     if (sourceSampleRate_.load(std::memory_order_acquire) == 0) {
         sourceSampleRate_.store(nativeRate, std::memory_order_release);
     }
+    if ((streamingActive_ || !trackBuffer_.empty()) && outputChannels_ != resampledPack.format.channels)
+        return Result::failure("Stem channels differ from source");
     outputChannels_ = resampledPack.format.channels;
     stemPack_ = std::move(resampledPack);
     stemModeActive_.store(true, std::memory_order_release);
@@ -466,7 +505,8 @@ Result AudioEngine::separateLoadedTrack(
 
     StemPack pack;
     if (!cacheDir.empty() && !trackCacheKey.empty()) {
-        if (separator.loadFromCache(trackCacheKey, pack).ok) {
+        if (separator.loadFromCache(trackCacheKey, pack).ok &&
+            std::all_of(pack.stems.begin(), pack.stems.end(), [](const auto& stem) { return !stem.empty(); })) {
             if (onProgress) onProgress(1.0f, "Загружено из кэша");
             return loadStemPack(std::move(pack));
         }
@@ -478,7 +518,7 @@ Result AudioEngine::separateLoadedTrack(
         }
         if (onProgress) onProgress(0.03f, "Декодирование трека");
         AudioBuffer decoded;
-        const Result dRes = AudioDecoder::decodeFile(filePath, decoded);
+        const Result dRes = AudioDecoder::decodeFile(filePath, decoded, 2);
         if (!dRes.ok) {
             return dRes;
         }
@@ -504,7 +544,7 @@ Result AudioEngine::separateLoadedTrack(
 Result AudioEngine::prepareAiMix44100(const std::filesystem::path& path, std::size_t& outTotalFrames) {
     outTotalFrames = 0;
     AudioBuffer decoded;
-    const Result dRes = AudioDecoder::decodeFile(path, decoded);
+    const Result dRes = AudioDecoder::decodeFile(path, decoded, 2);
     if (!dRes.ok) {
         return dRes;
     }
@@ -518,17 +558,10 @@ Result AudioEngine::prepareAiMix44100(const std::filesystem::path& path, std::si
     }
 
     const std::size_t frames = resampled.frameCount();
-    const std::uint16_t ch = resampled.format.channels;
-
+    decoded = {};
     std::lock_guard<std::mutex> lock(aiMutex_);
     aiTotalFrames_ = frames;
-    aiMix44100_.resize(frames * 2);
-    for (std::size_t f = 0; f < frames; ++f) {
-        const float l = resampled.samples[f * ch];
-        const float r = (ch >= 2) ? resampled.samples[f * ch + 1] : l;
-        aiMix44100_[f * 2 + 0] = l;
-        aiMix44100_[f * 2 + 1] = r;
-    }
+    aiMix44100_ = std::move(resampled.samples);
 
     for (auto& buf : aiAccum_) {
         buf.assign(frames * 2, 0.0f);
@@ -699,6 +732,7 @@ void AudioEngine::releaseAiStagingBuffers() noexcept {
 void AudioEngine::play() noexcept {
     needsFadeIn_.store(true, std::memory_order_release);
     state_.store(PlaybackState::Playing, std::memory_order_release);
+    wakeFeeder();
 }
 
 void AudioEngine::pause() noexcept {
@@ -708,7 +742,14 @@ void AudioEngine::pause() noexcept {
     }
 }
 
+void AudioEngine::configureEq(bool enabled, float preamp, Equalizer::Gains gains) noexcept {
+    const auto settings = Equalizer::design(outputSampleRate(), enabled, preamp, gains);
+    std::lock_guard lock(dataMutex_);
+    equalizer_.set(settings);
+}
+
 void AudioEngine::stop() noexcept {
+    std::lock_guard lock(dataMutex_);
     state_.store(PlaybackState::Stopped, std::memory_order_release);
     cursorFrame_.store(0, std::memory_order_release);
     pendingSeekFrame_.store(0, std::memory_order_release);
@@ -716,6 +757,7 @@ void AudioEngine::stop() noexcept {
     if (streamingActive_.load(std::memory_order_acquire)) {
         streamSeekTargetFrame_.store(0, std::memory_order_release);
         streamSeekRequested_.store(true, std::memory_order_release);
+        wakeFeeder();
     }
     needsFadeIn_.store(true, std::memory_order_release);
 }
@@ -723,17 +765,20 @@ void AudioEngine::stop() noexcept {
 void AudioEngine::seekFrame(std::size_t frameIndex) noexcept {
     const std::size_t limit = totalFrames();
     const std::size_t clamped = (limit > 0) ? std::min(frameIndex, limit) : frameIndex;
+    std::lock_guard lock(dataMutex_);
     pendingSeekFrame_.store(clamped, std::memory_order_release);
     hasPendingSeek_.store(true, std::memory_order_release);
     cursorFrame_.store(clamped, std::memory_order_release);
     if (streamingActive_.load(std::memory_order_acquire) && !stemModeActive_.load(std::memory_order_acquire)) {
         streamSeekTargetFrame_.store(clamped, std::memory_order_release);
         streamSeekRequested_.store(true, std::memory_order_release);
+        wakeFeeder();
     }
     needsFadeIn_.store(true, std::memory_order_release);
 }
 
 void AudioEngine::setPlaybackSpeed(float speed) noexcept {
+    if (!std::isfinite(speed)) return;
     playbackSpeed_.store(std::clamp(speed, 0.5f, 2.0f), std::memory_order_release);
 }
 
@@ -747,10 +792,15 @@ void AudioEngine::setStemModeActive(bool enabled) noexcept {
         stemModeActive_.store(false, std::memory_order_release);
         return;
     }
+    grainsInitialized_ = false;
     stemModeActive_.store(enabled, std::memory_order_release);
     if (!enabled && streamingActive_.load(std::memory_order_acquire)) {
+        workValidFrames_ = 0;
+        workCursor_ = 0;
+        grainsInitialized_ = false;
         streamSeekTargetFrame_.store(cursorFrame_.load(std::memory_order_acquire), std::memory_order_release);
         streamSeekRequested_.store(true, std::memory_order_release);
+        wakeFeeder();
     }
     needsFadeIn_.store(true, std::memory_order_release);
 }
@@ -817,8 +867,10 @@ void AudioEngine::sampleFrameLocked(
 void AudioEngine::fillStreamWorkWindow(std::size_t neededFrames) noexcept {
     const std::uint16_t channels = outputChannels_;
     // Discard already-consumed frames past half the window to keep memory bounded
-    if (workCursor_ >= 4096.0) {
-        const auto drop = static_cast<std::size_t>(workCursor_);
+    // Keep history for the overlapping grain at speeds above unity.
+    const double history = std::ceil(0.045 * outputSampleRate()) + 512;
+    if (workCursor_ >= history + 4096.0) {
+        const auto drop = static_cast<std::size_t>(workCursor_ - history);
         if (drop >= workValidFrames_) {
             workValidFrames_ = 0;
             workCursor_ = 0.0;
@@ -827,8 +879,8 @@ void AudioEngine::fillStreamWorkWindow(std::size_t neededFrames) noexcept {
             std::memmove(workWindow_.data(), workWindow_.data() + drop * channels, remain * channels * sizeof(float));
             workValidFrames_ = remain;
             workCursor_ -= static_cast<double>(drop);
-            grainAStart_ = std::max(0.0, grainAStart_ - static_cast<double>(drop));
-            grainBStart_ = std::max(0.0, grainBStart_ - static_cast<double>(drop));
+            grainAStart_ -= drop;
+            grainBStart_ -= drop;
         }
     }
 
@@ -869,13 +921,18 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
 
     if (!lock.owns_lock() || state_.load(std::memory_order_acquire) != PlaybackState::Playing) {
         std::memset(outInterleaved, 0, totalOutSamples * sizeof(float));
-        fadeGain_ = 0.0f;
+        peak_ = 0;
         return 0;
     }
 
     const bool useStems = stemModeActive_.load(std::memory_order_acquire) && stemPack_.ready;
     const bool useStream = !useStems && streamingActive_.load(std::memory_order_acquire);
 
+    if (useStream && (streamSeekRequested_ || streamFailed_)) {
+        if (streamFailed_) state_ = PlaybackState::Stopped;
+        std::memset(outInterleaved, 0, totalOutSamples * sizeof(float));
+        return 0;
+    }
     if (hasPendingSeek_.exchange(false, std::memory_order_acq_rel)) {
         const std::size_t seekPos = pendingSeekFrame_.load(std::memory_order_acquire);
         cursorFrameFrac_ = static_cast<double>(seekPos);
@@ -888,18 +945,42 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
         fadeGain_ = 0.0f;
     }
 
+    if (fadeGain_ == 0.f) equalizer_.reset();
+    auto finish = [&](std::size_t frames) {
+        equalizer_.process(outInterleaved, frames, channels);
+        float peak = 0;
+        for (std::size_t i = 0; i < frames * channels; ++i)
+            peak = std::max(peak, std::fabs(outInterleaved[i]));
+        peak_.store(peak, std::memory_order_relaxed);
+        return frames;
+    };
+
     const float speed = playbackSpeed_.load(std::memory_order_acquire);
     const bool keepPitch = preservePitch_.load(std::memory_order_acquire);
     const bool unitySpeed = std::fabs(speed - 1.0f) < 0.002f;
     const float sr = static_cast<float>(outputSampleRate_.load(std::memory_order_acquire));
     const float fadeStep = 1.0f / std::max(1.0f, 0.006f * sr);
 
+    if (unitySpeed || !keepPitch) grainsInitialized_ = false;
     std::size_t renderedFrames = 0;
 
     if (useStream) {
         const std::size_t maxFrames = streamTotalFrames_.load(std::memory_order_acquire);
         if (unitySpeed) {
-            renderedFrames = ringReadFrames(outInterleaved, requestedFrames);
+            // Drain prefetched samples when leaving pitch/speed processing.
+            const auto used = static_cast<std::size_t>(workCursor_);
+            if (used < workValidFrames_) {
+                renderedFrames = std::min(requestedFrames, workValidFrames_ - used);
+                std::memcpy(outInterleaved, workWindow_.data() + used * channels,
+                            renderedFrames * channels * sizeof(float));
+                workCursor_ += renderedFrames;
+            }
+            if (workCursor_ >= workValidFrames_) {
+                workCursor_ = 0;
+                workValidFrames_ = 0;
+                renderedFrames += ringReadFrames(outInterleaved + renderedFrames * channels,
+                                                 requestedFrames - renderedFrames);
+            }
             if (renderedFrames > 0 && fadeGain_ < 1.0f) {
                 for (std::size_t f = 0; f < renderedFrames; ++f) {
                     fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep);
@@ -919,7 +1000,7 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
             fillStreamWorkWindow(need);
             float sample[8]{};
             for (std::size_t f = 0; f < requestedFrames; ++f) {
-                if (workCursor_ + 1.0 >= static_cast<double>(workValidFrames_)) {
+                if (workCursor_ >= workValidFrames_ || (workCursor_ + 1 >= workValidFrames_ && !streamEof_)) {
                     if (streamEof_.load(std::memory_order_acquire)) {
                         state_.store(PlaybackState::Stopped, std::memory_order_release);
                     }
@@ -943,15 +1024,15 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
 
             if (!grainsInitialized_) {
                 grainPhase_ = 0.0;
-                grainAStart_ = 0.0;
-                grainBStart_ = 0.0;
+                grainAStart_ = workCursor_;
+                grainBStart_ = workCursor_ - halfGrain;
                 grainsInitialized_ = true;
             }
 
             float sampleA[8]{};
             float sampleB[8]{};
             for (std::size_t f = 0; f < requestedFrames; ++f) {
-                if (workCursor_ + grainSize >= static_cast<double>(workValidFrames_)) {
+                if (workCursor_ >= workValidFrames_ || (workCursor_ + grainSize >= workValidFrames_ && !streamEof_)) {
                     if (streamEof_.load(std::memory_order_acquire)) {
                         state_.store(PlaybackState::Stopped, std::memory_order_release);
                     }
@@ -989,7 +1070,7 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
             ? std::min(static_cast<std::size_t>(cursorFrameFrac_), maxFrames)
             : static_cast<std::size_t>(cursorFrameFrac_);
         cursorFrame_.store(clampedCursor, std::memory_order_release);
-        return renderedFrames;
+        return finish(renderedFrames);
     }
 
     // Buffered / Stems mode
@@ -1057,7 +1138,7 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
         if (!grainsInitialized_) {
             grainPhase_ = 0.0;
             grainAStart_ = cursorFrameFrac_;
-            grainBStart_ = cursorFrameFrac_;
+            grainBStart_ = cursorFrameFrac_ - halfGrain;
             grainsInitialized_ = true;
         }
 
@@ -1098,7 +1179,7 @@ std::size_t AudioEngine::render(float* outInterleaved, std::size_t requestedFram
 
     cursorFrame_.store(static_cast<std::size_t>(std::min(cursorFrameFrac_, static_cast<double>(maxFrames))),
                        std::memory_order_release);
-    return renderedFrames;
+    return finish(renderedFrames);
 }
 
 } // namespace overdose

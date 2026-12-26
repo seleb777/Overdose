@@ -47,7 +47,7 @@ object LyricsRepository {
         if (!direct.isNullOrBlank()) {
             val audioFile = File(direct)
             val lrcFile = File(audioFile.parentFile, "${audioFile.nameWithoutExtension}.lrc")
-            if (lrcFile.exists() && lrcFile.canRead()) {
+            if (lrcFile.canRead() && lrcFile.length() in 1..2_000_000L) {
                 val parsed = parseLrc(lrcFile.readText(StandardCharsets.UTF_8))
                 if (parsed.isNotEmpty()) {
                     return "Локальный .lrc" to parsed
@@ -92,13 +92,14 @@ object LyricsRepository {
                 setRequestProperty("User-Agent", "OverdosePlayer/0.3.0 (Android)")
             }
 
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                error("Текст не найден в LRCLIB (HTTP $code)")
-            }
+            val body = try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("Текст не найден в LRCLIB (HTTP $code)")
 
-            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            conn.disconnect()
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
 
             val jsonObj = if (body.trimStart().startsWith("[")) {
                 val arr = org.json.JSONArray(body)

@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package com.overdose.player.audio
 
 import android.content.Context
@@ -17,19 +19,21 @@ data class ArtworkData(
 )
 
 object AlbumArtLoader {
-    private val cache = object : LruCache<Long, ArtworkData>(36) {}
-
-    fun getCached(trackId: Long): ArtworkData? = cache.get(trackId)
+    private val cache = object : LruCache<String, ArtworkData>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ArtworkData) = value.bitmap.allocationByteCount
+    }
+    private val workers = Dispatchers.IO.limitedParallelism(3)
+    fun trim() = cache.evictAll()
 
     suspend fun load(context: Context, track: LocalTrack, targetPx: Int = 512): ArtworkData? {
-        cache.get(track.id)?.let { return it }
-
-        return withContext(Dispatchers.IO) {
+        val key = "${track.key}:${track.modified}:$targetPx"
+        cache.get(key)?.let { return it }
+        return withContext(workers) {
+            cache.get(key)?.let { return@withContext it }
             val bmp = extractBitmap(context, track, targetPx) ?: return@withContext null
-            val accent = extractAmbientColor(bmp)
-            val data = ArtworkData(bmp, accent)
-            cache.put(track.id, data)
-            data
+            val software = if (bmp.config == Bitmap.Config.HARDWARE)
+                bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@withContext null else bmp
+            ArtworkData(software, extractAmbientColor(software)).also { cache.put(key, it) }
         }
     }
 
@@ -72,7 +76,7 @@ object AlbumArtLoader {
     private fun extractAmbientColor(bitmap: Bitmap): Color {
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= 0 || h <= 0) return Color(0xFF13222B)
+        if (w <= 0 || h <= 0) return Color(0xFF81DCFF)
 
         var rSum = 0L
         var gSum = 0L
@@ -101,10 +105,13 @@ object AlbumArtLoader {
             y += stepY
         }
 
-        if (count == 0L) return Color(0xFF16242E)
-        val r = ((rSum / count) * 0.42f).toInt().coerceIn(14, 110)
-        val g = ((gSum / count) * 0.42f).toInt().coerceIn(18, 110)
-        val b = ((bSum / count) * 0.42f).toInt().coerceIn(22, 125)
-        return Color(red = r, green = g, blue = b)
+        if (count == 0L) return Color(0xFF81DCFF)
+        val hsv = FloatArray(3)
+        android.graphics.Color.RGBToHSV((rSum / count).toInt(), (gSum / count).toInt(),
+            (bSum / count).toInt(), hsv)
+        if (hsv[1] < .08f) return Color(0xFF81DCFF)
+        hsv[1] = hsv[1].coerceIn(.32f, .52f)
+        hsv[2] = 1f
+        return Color(android.graphics.Color.HSVToColor(hsv))
     }
 }

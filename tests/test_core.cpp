@@ -284,7 +284,138 @@ void testStreamingAndWaveformAndAiStaging() {
     std::filesystem::remove(tempWav, ec);
 }
 
+void testEqualizer() {
+    auto signal = makeSineBuffer(48000, 48000, 1000, .1f);
+    auto pcm = signal.samples;
+    overdose::Equalizer eq;
+    eq.process(pcm.data(), signal.frameCount(), 2);
+    expect(pcm == signal.samples, "Disabled EQ preserves float samples exactly");
+    eq.set(eq.design(48000, true, 0, {0, 0, 6, 0, 0}));
+    eq.process(pcm.data(), signal.frameCount(), 2);
+    double wet = 0, dry = 0;
+    for (std::size_t i = 48000; i < pcm.size(); ++i) {
+        wet += pcm[i] * pcm[i];
+        dry += signal.samples[i] * signal.samples[i];
+    }
+    const double db = 10 * std::log10(wet / dry);
+    std::cout << "1 kHz EQ gain: " << db << " dB\n";
+    expect(std::abs(db - 6) < .01, "1 kHz gain matches design");
+    pcm = signal.samples;
+    eq.set(eq.design(48000, true, -6, {}));
+    eq.process(pcm.data(), 512, 2);
+    expect(near(pcm[984], .05f, .001f), "Preamp attenuates");
+    eq.set(eq.design(48000, true, 0, {12, 12, 12, 12, 12}));
+    eq.reset();
+    pcm.assign(2048, 1.f);
+    eq.process(pcm.data(), 1024, 2);
+    for (float x : pcm) expect(std::isfinite(x) && std::abs(x) <= 1, "Overload bounded");
+    eq.set(eq.design(48000, false, -6, {}));
+    eq.process(pcm.data(), 256, 2);
+    pcm = signal.samples;
+    eq.process(pcm.data(), signal.frameCount(), 2);
+    expect(pcm == signal.samples, "Live bypass exact after transition");
+}
+
+void testStreamIntegrity() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose_test_seek.wav";
+    {
+        auto src = makeConstantBuffer(48000, 48000, .25f);
+        src.format.channels = 1;
+        src.samples.resize(48000);
+        std::fill(src.samples.begin() + 24000, src.samples.end(), -.5f);
+        expect(overdose::AudioDecoder::writeWavFile(path, src).ok, "Mono fixture");
+        overdose::AudioEngine e;
+        expect(e.loadTrack(path).ok && e.outputChannels() == 2, "Stereo output contract");
+        e.play();
+        std::vector<float> out(1026, 9);
+        e.render(out.data(), 512);
+        expect(out[1024] == 9 && near(out[1022], .25f) && out[1022] == out[1023], "Stereo bounds");
+        for (int i = 0; i < 80; ++i) e.seekFrame(i % 2 ? 30000 : 1000);
+        std::size_t got = 0;
+        for (int i = 0; i < 500 && !got; ++i) {
+            got = e.render(out.data(), 512);
+            if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(got == 512 && near(out[1022], -.5f) && e.cursorFrame() == 30512, "No stale PCM after seek");
+    }
+#ifdef OVERDOSE_WITH_SOXR
+    for (auto rate : {44100, 96000, 192000}) {
+        auto src = makeSineBuffer(rate, rate, 1000, .2f);
+        expect(overdose::AudioDecoder::writeWavFile(path, src).ok, "SRC fixture");
+        overdose::AudioEngine e;
+        expect(e.loadTrack(path).ok, "Open SRC fixture");
+        e.play();
+        std::vector<float> out(512);
+        std::size_t count = 0;
+        for (int i = 0; i < 1500 && e.state() == overdose::PlaybackState::Playing; ++i) {
+            auto n = e.render(out.data(), 256);
+            count += n;
+            if (!n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::cout << rate << " Hz -> " << count << " frames\n";
+        expect(count == 48000 && !e.streamFailed(), "Drain all resampled PCM");
+    }
+#endif
+    std::filesystem::remove(path);
+}
+
+void testSpeedTransitionAndPause() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose-speed.wav";
+    auto src = makeConstantBuffer(48000, 48000, .6f);
+    std::fill_n(src.samples.begin(), 3000, -.2f);
+    expect(overdose::AudioDecoder::writeWavFile(path, src).ok, "Speed fixture");
+    overdose::AudioEngine e;
+    expect(e.loadTrack(path).ok, "Load speed fixture");
+    e.setPlaybackSpeed(.75f);
+    e.play();
+    std::array<float, 1024> out{};
+    expect(e.render(out.data(), 512) == 512, "Pitch playback");
+    e.setPlaybackSpeed(1.f);
+    expect(e.render(out.data(), 512) == 512 && near(out.back(), -.2f), "Do not skip prefetch on speed reset");
+    e.pause();
+    const auto paused = e.cursorFrame();
+    expect(!e.render(out.data(), 512) && e.cursorFrame() == paused, "Pause freezes transport");
+    for (auto sample : out) expect(sample == 0, "Pause clears entire block");
+    e.play();
+    expect(e.render(out.data(), 512) == 512, "Resume");
+    e.stop();
+    std::filesystem::remove(path);
+}
+
+void testConcurrentControl() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose-stress.wav";
+    expect(overdose::AudioDecoder::writeWavFile(path, makeConstantBuffer(44100, 150000, .1f)).ok, "Stress fixture");
+    overdose::AudioEngine e;
+    expect(e.loadTrack(path).ok, "Load stress fixture");
+    std::atomic<bool> done{false};
+    std::thread audio([&] {
+        std::array<float, 386> pcm{};
+        pcm[384] = 5.f;
+        while (!done) {
+            e.render(pcm.data(), 192);
+            expect(pcm[384] == 5.f, "Transport must not overwrite next buffer");
+            for (float sample : pcm) expect(std::isfinite(sample), "Finite PCM under concurrent control");
+            std::this_thread::yield();
+        }
+    });
+    for (unsigned i = 0; i < 100; ++i) {
+        if (i % 10 == 0) expect(e.loadTrack(path).ok, "Concurrent replacement");
+        e.play();
+        e.seekFrame(i * 480);
+        e.setPlaybackSpeed(i % 2 ? .5f : 2.f);
+        e.configureEq(i % 2, -3, {0, 3, 0, 0, -6});
+        if (i % 3 == 0) e.pause();
+    }
+    done = true;
+    audio.join();
+    std::filesystem::remove(path);
+}
+
 int main() {
+    testSpeedTransitionAndPause();
+    testConcurrentControl();
+    testEqualizer();
+    testStreamIntegrity();
     testWavAndMiniaudioDecodeRoundTrip();
     testSoxResampler();
     testDeclickSeekAndStemMixerPresets();
@@ -292,6 +423,6 @@ int main() {
     testStemSeparationTiers();
     testStemCache();
     testStreamingAndWaveformAndAiStaging();
-    std::cout << "[PASS] All Overdose v0.4.0 core unit tests passed.\n";
+    std::cout << "[PASS] All Overdose core unit tests passed.\n";
     return 0;
 }

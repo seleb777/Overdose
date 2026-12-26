@@ -3,6 +3,17 @@ package com.overdose.player.audio
 class OverdoseNative(sampleRate: Int = 48000) {
     private var handle: Long = nativeCreate(sampleRate)
 
+    fun peak() = nativePeak(handle)
+    fun failed() = nativeFailed(handle)
+    fun outputRunning() = nativeRunning(handle)
+    fun configureEq(enabled: Boolean, preamp: Float, bands: List<Float>) =
+        nativeConfigureEq(handle, enabled, preamp, bands.toFloatArray())
+
+    private external fun nativePeak(handle: Long): Float
+    private external fun nativeFailed(handle: Long): Boolean
+    private external fun nativeRunning(handle: Long): Boolean
+    private external fun nativeConfigureEq(handle: Long, enabled: Boolean, preamp: Float, bands: FloatArray)
+
     fun startOutput(exclusive: Boolean): Boolean =
         if (handle != 0L) nativeStartOutput(handle, exclusive) else false
 
@@ -17,7 +28,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
         if (handle != 0L) nativeLoadTrack(handle, path) else false
 
     fun extractWaveform(path: String, barCount: Int = 72): FloatArray =
-        nativeExtractWaveform(path, barCount)
+        nativeExtractWaveform(path, barCount) ?: floatArrayOf()
 
     fun separateLoadedTrack(qualityTier: Int, cacheDir: String, trackKey: String): Boolean =
         if (handle != 0L) nativeSeparateLoadedTrack(handle, qualityTier, cacheDir, trackKey) else false
@@ -130,7 +141,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeEnsureOutputStarted(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeStopOutput(handle: Long)
     private external fun nativeLoadTrack(handle: Long, path: String): Boolean
-    private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray
+    private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray?
     private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
     private external fun nativePrepareAiMix(handle: Long, path: String): Long
     private external fun nativeReadAiChunkPlanar(handle: Long, startFrame: Long, chunkFrames: Int, outPlanar: FloatArray): Boolean

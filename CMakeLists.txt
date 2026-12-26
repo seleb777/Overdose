@@ -62,7 +62,11 @@ if(OVERDOSE_ENABLE_SOXR)
         GIT_TAG 0.1.3
         GIT_SHALLOW TRUE
     )
-    list(APPEND CMAKE_MODULE_PATH "${CMAKE_BINARY_DIR}/_deps/soxr-src/cmake/Modules")
+    if(FETCHCONTENT_SOURCE_DIR_SOXR)
+        list(APPEND CMAKE_MODULE_PATH "${FETCHCONTENT_SOURCE_DIR_SOXR}/cmake/Modules")
+    else()
+        list(APPEND CMAKE_MODULE_PATH "${CMAKE_BINARY_DIR}/_deps/soxr-src/cmake/Modules")
+    endif()
     FetchContent_MakeAvailable(soxr)
     if(NOT MSVC AND TARGET soxr)
         if(ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
