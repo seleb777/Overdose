@@ -373,15 +373,6 @@ private fun Mixer(s: PlayerUiState, player: PlayerController, show: (Sheet?) -> 
 @Composable
 private fun Lyrics(s: PlayerUiState, player: PlayerController) {
     val lyrics = s.lyrics
-    val ms = player.positionMs.collectAsState()
-    val list = rememberLazyListState()
-    val active by remember(lyrics.lines) {
-        derivedStateOf {
-            if ((lyrics.lines.firstOrNull()?.timeMs ?: -1) < 0) -1
-            else lyrics.lines.binarySearchBy(ms.value) { it.timeMs }.let { if (it < 0) -it - 2 else it }
-        }
-    }
-    LaunchedEffect(active) { if (active >= 0 && !list.isScrollInProgress) list.animateScrollToItem((active - 2).coerceAtLeast(0)) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
         Text("Текст песни", style = Heading, color = Ink)
         Text(s.currentTrack?.title.orEmpty(), color = Subtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -392,14 +383,8 @@ private fun Lyrics(s: PlayerUiState, player: PlayerController) {
                 TextButton(onClick = { player.fetchLyricsForCurrentTrack() }) { Text("Найти в LRCLIB") }
             }
             else -> {
-                Text(lyrics.sourceLabel, color = Accent)
-                LazyColumn(state = list, modifier = Modifier.fillMaxWidth()) {
-                    itemsIndexed(lyrics.lines) { i, line ->
-                        Text(line.text, Modifier.fillMaxWidth().clickable(enabled = line.timeMs >= 0) {
-                            player.seekToMs(line.timeMs)
-                        }.padding(vertical = 12.dp), style = Heading,
-                            color = if (active == i) Accent else if (active < 0) Ink else Subtle)
-                    }
+                key(s.currentTrack?.key, lyrics.lines) {
+                    LyricsReader(lyrics, player, s.playbackSpeed)
                 }
             }
         }

@@ -164,7 +164,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
                             shape = RoundedCornerShape(topStart = radius, topEnd = radius)
                         } else shape = androidx.compose.ui.graphics.RectangleShape
                     }.background(background)) {
-                        PlayerScreen(state, track, viewModel, art, motion, fit, { fit = !fit }, { displayPlayer(false) }, open)
+                        PlayerScreen(state, track, viewModel, art, motion, sheet == null && expanded, fit, { fit = !fit }, { displayPlayer(false) }, open)
                     }
                 }
             }

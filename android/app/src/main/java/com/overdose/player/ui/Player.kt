@@ -67,7 +67,7 @@ internal fun MiniPlayer(s: PlayerUiState, t: LocalTrack, player: PlayerControlle
 
 @Composable
 internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerController,
-    art: ArtworkData?, motion: PlayerMotion, fit: Boolean, toggleFit: () -> Unit,
+    art: ArtworkData?, motion: PlayerMotion, foreground: Boolean, fit: Boolean, toggleFit: () -> Unit,
     collapse: () -> Unit, open: (Sheet) -> Unit) {
     var preview by remember(t.key) { mutableStateOf<Float?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -120,7 +120,7 @@ internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerControl
             }
         }
         val controls: @Composable () -> Unit = {
-            Transport(s, t, player, open, compact, preview) { preview = it }
+            Transport(s, t, player, open, compact, foreground, preview) { preview = it }
         }
         if (wide) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -277,11 +277,11 @@ private fun Orbit(s: PlayerUiState, player: PlayerController) {
 
 @Composable
 private fun Transport(s: PlayerUiState, t: LocalTrack, player: PlayerController, open: (Sheet) -> Unit,
-    compact: Boolean, preview: Float?, onPreview: (Float?) -> Unit) {
+    compact: Boolean, foreground: Boolean, preview: Float?, onPreview: (Float?) -> Unit) {
     val favorite = t.key in s.favorites
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 4.dp)) {
         key(t.key) {
-            Waveform(player.positionMs, s.durationMs, s.waveformPeaks, !s.isLoading,
+            Waveform(player.positionMs, s.durationMs, s.waveformPeaks, !s.isLoading, foreground && s.isPlaying,
                 preview, onPreview, player::seekToFraction)
         }
         Row(Modifier.fillMaxWidth().padding(vertical = if (compact) 8.dp else 20.dp), horizontalArrangement = Arrangement.SpaceBetween,
@@ -364,13 +364,15 @@ private fun PlayKey(playing: Boolean, loading: Boolean, toggle: () -> Unit, smal
 
 @Composable
 private fun Waveform(position: StateFlow<Long>, duration: Long, peaks: List<Float>,
-    ready: Boolean, preview: Float?, onPreview: (Float?) -> Unit, seek: (Float) -> Unit) {
+    ready: Boolean, moving: Boolean, preview: Float?, onPreview: (Float?) -> Unit, seek: (Float) -> Unit) {
     val ms = position.collectAsStateWithLifecycle()
     val second by remember(ms) { derivedStateOf { ms.value / 1000 } }
     val fraction = preview ?: if (duration > 0) (second * 1000f / duration).coerceIn(0f, 1f) else 0f
     val color = Accent
     val expansion by animateFloatAsState(if (preview == null) 0f else 1f, tween(140), label = "Детали волны")
     val path = remember { Path() }
+    val wave = rememberWave(moving && ready && preview == null && duration > 0)
+    val waveHeight by animateFloatAsState(if (wave.running) 1f else 0f, tween(190), label = "Волна")
     // Slider may finish a quick tap before recomposition has delivered the new preview.
     var pending by remember { mutableStateOf<Float?>(null) }
     Slider(value = fraction, onValueChange = { pending = it; onPreview(it) }, enabled = ready && duration > 0,
@@ -383,15 +385,10 @@ private fun Waveform(position: StateFlow<Long>, duration: Long, peaks: List<Floa
                 val live = preview ?: (ms.value.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f, 1f)
                 val x = size.width * live
                 val y = center.y
-                val width = minOf(x, 44.dp.toPx())
-                val lift = minOf(width * .32f, 12.dp.toPx()) * (1f - expansion)
-                drawLine(Muted.copy(alpha = .6f), Offset(x, y), Offset(size.width, y), 2.dp.toPx())
-                path.reset()
-                path.moveTo(0f, y)
-                path.lineTo(x - width, y)
-                path.cubicTo(x - width * .7f, y, x - width * .66f, y - lift, x - width * .43f, y - lift)
-                path.cubicTo(x - width * .2f, y - lift, x - width * .19f, y, x, y)
-                drawPath(path, color, style = Stroke(2.dp.toPx()))
+                val gap = 7.dp.toPx()
+                if (x + gap < size.width) drawLine(Muted.copy(alpha = .64f),
+                    Offset(x + gap, y), Offset(size.width, y), 3.dp.toPx(), StrokeCap.Round)
+                drawPlayedWave(path, x - gap, wave.phase, waveHeight * (1f - expansion), color)
                 if (expansion > 0 && peaks.isNotEmpty()) {
                     val step = size.width / peaks.size
                     peaks.forEachIndexed { i, amplitude ->
@@ -401,7 +398,8 @@ private fun Waveform(position: StateFlow<Long>, duration: Long, peaks: List<Floa
                             step * .58f, StrokeCap.Round)
                     }
                 }
-                drawCircle(Ink, (5 + 2 * expansion).dp.toPx(), Offset(x, y))
+                val half = (9 + 5 * expansion).dp.toPx()
+                drawLine(Ink, Offset(x, y - half), Offset(x, y + half), 4.dp.toPx(), StrokeCap.Round)
             }
         })
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

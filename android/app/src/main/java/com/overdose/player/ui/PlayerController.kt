@@ -88,6 +88,7 @@ class PlayerController(private val app: Application) {
             }
         }.build()
 
+    internal var followingLyrics = false
     private var motionAllowed = true
     fun setVisible(value: Boolean, motion: Boolean = true) {
         visible = value
@@ -117,6 +118,7 @@ class PlayerController(private val app: Application) {
                 delay(when {
                     remaining in 1..600 -> 25L
                     !visible -> 300L
+                    followingLyrics -> 32L
                     meter -> 50L
                     else -> 100L
                 })

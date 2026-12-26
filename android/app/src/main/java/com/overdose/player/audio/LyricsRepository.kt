@@ -9,36 +9,44 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 object LyricsRepository {
-    private val lrcRegex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]\s*(.*)""")
+    private val stamp = Regex("""\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?]""")
+    private val offset = Regex("""(?i)\[offset:\s*([+-]?\d+)\s*]""")
 
     fun parseLrc(rawText: String): List<LyricLine> {
         val synced = mutableListOf<LyricLine>()
         val plain = mutableListOf<LyricLine>()
-
-        rawText.lines().forEach { line ->
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) return@forEach
-            val match = lrcRegex.matchEntire(trimmed)
-            if (match != null) {
-                val min = match.groupValues[1].toLongOrNull() ?: 0L
-                val sec = match.groupValues[2].toLongOrNull() ?: 0L
-                val fracStr = match.groupValues[3]
-                val ms = when (fracStr.length) {
-                    1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
-                    2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
-                    3 -> fracStr.toLongOrNull() ?: 0L
-                    else -> 0L
-                }
-                val text = match.groupValues[4].trim()
-                if (text.isNotEmpty()) {
-                    synced.add(LyricLine(min * 60_000L + sec * 1_000L + ms, text))
-                }
-            } else if (!trimmed.startsWith("[")) {
-                plain.add(LyricLine(-1L, trimmed))
+        var advance = 0L
+        for (raw in rawText.removePrefix("\uFEFF").lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val shift = offset.matchEntire(line)
+            if (shift != null) {
+                advance = shift.groupValues[1].toIntOrNull()?.toLong() ?: 0L
+                continue
             }
+            if (!line.startsWith('[')) {
+                plain.add(LyricLine(-1L, line))
+                continue
+            }
+            var index = 0
+            val times = mutableListOf<Long>()
+            while (true) {
+                val match = stamp.matchAt(line, index) ?: break
+                val (minutes, seconds, fraction) = match.destructured
+                times.add(minutes.toLong() * 60_000L + seconds.toLong() * 1_000L +
+                    fraction.padEnd(3, '0').toLong())
+                index = match.range.last + 1
+                while (index < line.length && line[index].isWhitespace()) index++
+            }
+            if (times.isEmpty() || index == line.length) continue
+            val text = line.substring(index)
+            for (time in times) synced.add(LyricLine(time, text))
         }
-
-        return if (synced.isNotEmpty()) synced.sortedBy { it.timeMs } else plain
+        if (synced.isEmpty()) return plain
+        // Bilingual lines with the same timestamp are highlighted and scrolled as one block.
+        return synced.groupBy { (it.timeMs - advance).coerceAtLeast(0L) }.toSortedMap().map { (ms, group) ->
+            LyricLine(ms, group.distinctBy { it.text }.joinToString("\n") { it.text })
+        }
     }
 
     fun loadLocalOrCachedLyrics(context: Context, track: LocalTrack): Pair<String, List<LyricLine>>? {
@@ -89,7 +97,7 @@ object LyricsRepository {
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.3.0 (Android)")
+                setRequestProperty("User-Agent", "OverdosePlayer/0.7.0 (Android)")
             }
 
             val body = try {

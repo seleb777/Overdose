@@ -1,7 +1,26 @@
-# Overdose Android Layer
+# Overdose Music для Android · 0.7.0
 
-Android-оболочка над C++20-ядром `overdose_core`:
+[Скачать подписанный APK для ARM64](https://github.com/seleb777/Overdose/releases/download/v0.7.0/Overdose-0.7.0-arm64.apk)
 
-- **Аудиовыход**: **Google Oboe** (AAudio `LowLatency` / `Exclusive` 32-bit float на Android 14–17 / ColorOS 17 + поддержка `AudioMixerAttributes` / `MIXER_BEHAVIOR_BIT_PERFECT` для USB ЦАП).
-- **JNI-мост**: `android/jni/overdose_jni.cpp` связывает Kotlin/Jetpack Compose с `overdose::AudioEngine` и `overdose::StemMixer`.
-- **UI**: Jetpack Compose + AGSL `RuntimeShader` (120 Гц, эстетика Persona 3 Reload / LANE, экран управления стемами `Vocals / Drums / Bass / Other`).
+## Установка
+
+Android 8 или новее, arm64-v8a. Пакет `com.overdose.music` устанавливается рядом с Overdose 0.6.0 и Tide. Сохраните прежнюю установку, если вам нужны её плейлисты, избранное или кэш. В новой установке дайте доступ к аудиофайлам или выберите запись вручную.
+
+## Управление
+
+- Проведите по обложке влево или вправо для смены песни. Потяните плеер вниз, чтобы вернуться к библиотеке.
+- Цветная волна показывает прослушанную часть. Во время перемотки видна огибающая, если она рассчитана. При отключённых системных анимациях индикатор остаётся прямым.
+- В разделе «Текст» доступна синхронизация по LRC. Локальный файл должен называться как запись и лежать рядом с ней. Android может ограничить доступ к соседнему файлу. Если текста нет, можно вручную запустить поиск в LRCLIB. Для перехода по времени коснитесь строки.
+- РЗТ открывается рядом с названием песни. Поиск по сети включается отдельно. При включении сайт получает поисковые запросы с названиями релизов. В настройках можно выбрать чёрную тему и круговую волну PCM.
+
+## Сборка
+
+Оболочка на Kotlin и Jetpack Compose использует C++20 через `jni/overdose_jni.cpp`. Аудиовыход работает через Oboe. Режим и частота зависят от устройства. Аппаратный bit-perfect и фиксированная частота кадров не гарантируются.
+
+Требуются JDK 17, SDK 35, NDK 29.0.14206865 и CMake 3.31.6. В каталоге android выполните
+
+```sh
+bash gradlew testReleaseUnitTest lintRelease assembleRelease
+```
+
+Release собирается без подписи. APK для публикации подписывается отдельно ключом выпуска. Сборка assembleDebug использует пакет com.overdose.music.debug. Для тестирования дизайна оставлен вариант assembleTide с прежним идентификатором com.overdose.player.tide.

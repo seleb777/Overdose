@@ -10,11 +10,11 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "com.overdose.player"
+        applicationId = "com.overdose.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 11
+        versionName = "0.7.0"
 
         ndk {
             abiFilters += listOf(providers.gradleProperty("overdoseAbi").orElse("arm64-v8a").get())
@@ -34,6 +34,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -46,8 +49,7 @@ android {
         create("tide") {
             initWith(getByName("release"))
             matchingFallbacks += "release"
-            applicationIdSuffix = ".tide"
-            versionNameSuffix = "-tide.2"
+            versionNameSuffix = "-tide"
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -71,6 +73,11 @@ android {
             version = "3.31.6"
         }
     }
+}
+
+// Keep the preview's existing data and installation separate from stable releases.
+androidComponents.onVariants(androidComponents.selector().withBuildType("tide")) {
+    it.applicationId.set("com.overdose.player.tide")
 }
 
 dependencies {
