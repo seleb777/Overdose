@@ -42,6 +42,14 @@ android {
                 "proguard-rules.pro"
             )
         }
+        // Install the design preview alongside Overdose with its own preferences and data.
+        create("tide") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".tide"
+            versionNameSuffix = "-tide.1"
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {
