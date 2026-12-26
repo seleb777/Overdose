@@ -13,6 +13,7 @@ data class LocalTrack(
     val contentUri: Uri,
     val directPath: String? = null,
     val modified: Long = 0,
+    val year: Int = 0,
     // Keep the granted SAF URI for reading, use the MediaStore identity for membership.
     val key: String = contentUri.toString()
 )

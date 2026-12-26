@@ -47,7 +47,7 @@ android {
             initWith(getByName("release"))
             matchingFallbacks += "release"
             applicationIdSuffix = ".tide"
-            versionNameSuffix = "-tide.1"
+            versionNameSuffix = "-tide.2"
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -80,6 +80,7 @@ dependencies {
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 
     implementation("androidx.compose.ui:ui")

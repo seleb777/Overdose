@@ -49,6 +49,8 @@ internal fun Settings(s: PlayerUiState, player: PlayerController, open: (Sheet) 
         ThemeChoice(s.amoled) { player.setAppearance(it, s.reactive, s.dynamicColor) }
         Toggle("Цвет обложки", s.dynamicColor) { player.setAppearance(s.amoled, s.reactive, it) }
         Toggle("Круговая волна PCM", s.reactive) { player.setAppearance(s.amoled, it, s.dynamicColor) }
+        SectionTitle("Оценки РЗТ")
+        RztPreference()
         SectionTitle("Медиатека")
         Action(Icons.Rounded.FolderOpen, "Открыть файл", click = pick)
         Action(Icons.Rounded.Refresh, if (s.permissionGranted) "Обновить медиатеку" else "Разрешить доступ",
@@ -120,7 +122,7 @@ private fun Action(icon: ImageVector, label: String, note: String = "", click: (
 }
 
 @Composable
-private fun Toggle(title: String, checked: Boolean, change: (Boolean) -> Unit) {
+internal fun Toggle(title: String, checked: Boolean, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Switch) { change(!checked) },
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), color = Ink)
@@ -157,11 +159,18 @@ internal fun Panels(panel: Sheet, s: PlayerUiState, player: PlayerController, se
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)
         .padding(bottom = 24.dp)) {
         when (panel) {
+            Sheet.Ratings -> (selected ?: s.currentTrack)?.let {
+                if (it.key != s.currentTrack?.key) {
+                    AutoRating(it.artist, it.title, true, it.year)
+                    if (it.hasAlbum) AutoRating(it.albumArtist, it.album, false, it.year)
+                }
+                RatingsPanel(it)
+            }
             Sheet.Info -> TrackInfo(selected ?: s.currentTrack, s, player, show)
             Sheet.Playlist -> Playlist(s, selected, player, show)
             Sheet.Mixer -> Mixer(s, player, show)
             Sheet.Speed -> Speed(s, player)
-            Sheet.Signal -> Signal(s, player)
+            Sheet.Signal -> Signal(s, player, show)
             Sheet.Eq -> Equalizer(s, player)
             else -> Unit
         }
@@ -182,6 +191,7 @@ private fun TrackInfo(t: LocalTrack?, s: PlayerUiState, player: PlayerController
         Action(Icons.Rounded.GraphicEq, "Микшер") { show(Sheet.Mixer) }
         return
     }
+    Action(Icons.Rounded.StarOutline, "Оценки РЗТ", "Трек и релиз") { show(Sheet.Ratings) }
     val fav = t.key in s.favorites
     Action(if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
         if (fav) "Убрать из избранного" else "В избранное") { player.favorite(t); show(null) }
@@ -209,8 +219,10 @@ private fun Playlist(s: PlayerUiState, track: LocalTrack?, player: PlayerControl
 }
 
 @Composable
-private fun Signal(s: PlayerUiState, player: PlayerController) {
+private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) -> Unit) {
     Text("Аудиотракт", style = Heading, color = Ink)
+    if (s.currentTrack != null && s.currentTrack.contentUri != android.net.Uri.EMPTY)
+        Action(Icons.Rounded.StarOutline, "Оценки РЗТ", "Поиск и привязка") { show(Sheet.Ratings) }
     val source = s.sourceSampleRate
     val output = s.outputSampleRate
     val path = listOf(

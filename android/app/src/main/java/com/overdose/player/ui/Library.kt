@@ -141,11 +141,25 @@ internal fun Library(
                     Text("Создать плейлист")
                 }
             }
+            if (group != null && section == Section.Albums && rows.firstOrNull()?.hasAlbum == true) {
+                val album = rows.first()
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    AutoRating(album.albumArtist, album.album, false, album.year)
+                    RztCard(album.albumArtist, album.album)
+                }
+            }
             if (group == null && data.groups.isNotEmpty()) {
                 items(entries, key = { it.key }) { (name, tracks) ->
                     Column(Modifier.clickable { group = name }.padding(vertical = 8.dp)) {
                         val shape = if (section == Section.Artists) CircleShape else androidx.compose.ui.graphics.RectangleShape
-                        Cover(artwork(tracks.firstOrNull(), 384), Modifier.fillMaxWidth().aspectRatio(1f).clip(shape))
+                        val first = tracks.firstOrNull()
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Cover(artwork(first, 384), Modifier.fillMaxWidth().aspectRatio(1f).clip(shape))
+                            if (section == Section.Albums && first != null && first.hasAlbum) {
+                                AutoRating(first.albumArtist, first.album, false, first.year)
+                                RatingPill(first.albumArtist, first.album, null, track = false)
+                            }
+                        }
                         Text(name.substringBefore('\n'), Modifier.padding(top = 8.dp), color = Ink,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(if (section == Section.Albums) name.substringAfter('\n') else "Треков  ·  ${tracks.size}",
@@ -177,6 +191,8 @@ internal fun Library(
                 }
             } else {
                 items(rows, key = { it.key }, span = { GridItemSpan(maxLineSpan) }) { track ->
+                    if (section == Section.Artists && group != null)
+                        AutoRating(track.artist, track.title, true, track.year)
                     Song(track, track.key == state.currentTrack?.key, { play(track, rows) }) {
                         Tool(Icons.Rounded.MoreVert, "Меню трека", Subtle) { menu(track) }
                     }
@@ -190,7 +206,10 @@ internal fun Library(
 internal fun Song(t: LocalTrack, active: Boolean, play: () -> Unit, action: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = play).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Cover(artwork(t, 144), Modifier.size(48.dp))
+        Box(contentAlignment = Alignment.BottomEnd) {
+            Cover(artwork(t, 144), Modifier.size(48.dp))
+            RatingPill(t.artist, t.title, null, compact = true)
+        }
         TrackText(t, Modifier.weight(1f).padding(horizontal = 12.dp), if (active) Accent else Ink)
         Column(horizontalAlignment = Alignment.End) {
             Text(t.formatTag, style = Figures, color = Subtle)

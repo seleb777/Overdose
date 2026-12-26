@@ -5,8 +5,13 @@ package com.overdose.player.ui
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import kotlinx.coroutines.launch
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -17,7 +22,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.stateDescription
 import kotlin.math.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -44,25 +48,17 @@ import java.util.Locale
 
 @Composable
 internal fun MiniPlayer(s: PlayerUiState, t: LocalTrack, player: PlayerController,
-    art: ArtworkData?, modifier: Modifier, expand: () -> Unit) {
-    val position = player.positionMs.collectAsState()
+    art: ArtworkData?, motion: PlayerMotion, finish: (Boolean) -> Unit, expand: () -> Unit) {
+    val position = player.positionMs.collectAsStateWithLifecycle()
     val accent = Accent
-    val showPlayer by rememberUpdatedState(expand)
     Row(Modifier.fillMaxWidth().background(Panel).clickable(onClick = expand)
-        .pointerInput(Unit) {
-            var dy = 0f
-            detectVerticalDragGestures(onDragStart = { dy = 0f },
-                onDragEnd = { if (dy < -32.dp.toPx()) showPlayer() }) { change, distance ->
-                change.consume()
-                dy += distance
-            }
-        }
+        .playerDrag(motion, true, finish)
         .drawBehind {
             if (s.durationMs > 0) drawRect(accent, size = Size(
                 size.width * (position.value.toFloat() / s.durationMs).coerceIn(0f, 1f), 2.dp.toPx()))
         }.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Cover(art, modifier.size(48.dp))
+        Cover(art, Modifier.size(48.dp))
         TrackText(t, Modifier.weight(1f).padding(horizontal = 12.dp))
         PlayKey(s.isPlaying, s.isLoading, player::togglePlayPause, small = true)
         Tool(Icons.Rounded.SkipNext, "Следующий", action = player::playNext)
@@ -71,29 +67,43 @@ internal fun MiniPlayer(s: PlayerUiState, t: LocalTrack, player: PlayerControlle
 
 @Composable
 internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerController,
-    art: ArtworkData?, modifier: Modifier, collapse: () -> Unit, open: (Sheet) -> Unit) {
+    art: ArtworkData?, motion: PlayerMotion, fit: Boolean, toggleFit: () -> Unit,
+    collapse: () -> Unit, open: (Sheet) -> Unit) {
     var preview by remember(t.key) { mutableStateOf<Float?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight && maxWidth >= 560.dp
         val narrow = maxWidth < 340.dp
         val compact = maxHeight < 640.dp
         val title: @Composable () -> Unit = {
-            Column(Modifier.padding(horizontal = 24.dp)) {
-                val size = when {
-                    t.title.length > 16 || narrow -> 26
-                    t.title.length > 9 || wide -> 32
-                    else -> 40
+            Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                AnimatedContent(t, Modifier.weight(1f), transitionSpec = {
+                    (fadeIn(tween(190)) + slideInVertically(tween(235)) { it / 4 })
+                        .togetherWith(fadeOut(tween(120)) + slideOutVertically(tween(140)) { -it / 5 })
+                        .using(SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> tween(200) }))
+                }, label = "Композиция") { song ->
+                    val size = when {
+                        song.title.length > 16 || narrow -> 24
+                        song.title.length > 9 || wide -> 30
+                        else -> 38
+                    }
+                    Column(Modifier.clickable(role = Role.Button, onClickLabel = "О треке") { open(Sheet.Info) }) {
+                        Text(song.title, style = Display.copy(fontSize = size.sp, lineHeight = (size + 6).sp),
+                            color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(song.artist, Modifier.padding(top = 4.dp), color = Subtle, fontSize = 17.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Text(t.title, style = Display.copy(fontSize = size.sp, lineHeight = (size + 6).sp),
-                    color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(t.artist, Modifier.padding(top = 4.dp), color = Subtle, fontSize = 17.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (t.contentUri != android.net.Uri.EMPTY)
+                    RatingPill(t.artist, t.title, { open(Sheet.Ratings) })
             }
         }
         val hero: @Composable (Modifier) -> Unit = { bounds ->
             Box(bounds) {
-                Sleeve(t, art, modifier, player, wide, collapse, s, preview)
-                Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 6.dp),
+                Sleeve(t, art, Modifier.coverMotion(motion), player, wide, fit, toggleFit, s, preview)
+                Row(Modifier.fillMaxWidth().graphicsLayer {
+                    alpha = ((motion.progress - .45f) / .3f).coerceIn(0f, 1f)
+                }.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Tool(Icons.Rounded.KeyboardArrowDown, "Свернуть", action = collapse)
                     TextButton(onClick = { open(Sheet.Signal) }, modifier = Modifier.weight(1f)
@@ -124,7 +134,10 @@ internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerControl
         } else {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val height = maxHeight.coerceAtLeast(492.dp + 128.dp * (fontScale - 1f))
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).height(height)) {
+            val scroll = rememberScrollState()
+            // Don't let a zero-range Scrollable consume vertical slop before the player.
+            val overflow = if (height > maxHeight) Modifier.verticalScroll(scroll) else Modifier
+            Column(Modifier.fillMaxWidth().then(overflow).height(height)) {
                 hero(Modifier.fillMaxWidth().weight(1f))
                 controls()
             }
@@ -134,41 +147,68 @@ internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerControl
 
 @Composable
 private fun Sleeve(t: LocalTrack, art: ArtworkData?, modifier: Modifier, player: PlayerController, wide: Boolean,
-    collapse: () -> Unit, s: PlayerUiState, preview: Float?) {
+    fit: Boolean, toggleFit: () -> Unit, s: PlayerUiState, preview: Float?) {
     val haptic = LocalHapticFeedback.current
-    var delta by remember(t.key) { mutableStateOf(Offset.Zero) }
-    val resting by animateOffsetAsState(delta, spring(stiffness = Spring.StiffnessMedium), label = "Жест")
+    var dx by remember(t.key) { mutableFloatStateOf(0f) }
+    var touching by remember(t.key) { mutableStateOf(false) }
+    val recoil = remember(t.key) { Animatable(0f) }
+    val scope = rememberCoroutineScope()
     val base = MaterialTheme.colorScheme.background
     val focused by animateFloatAsState(if (preview != null) .68f else 0f, tween(160), label = "Перемотка")
-    Box(Modifier.fillMaxSize().pointerInput(t.key) {
-        detectDragGestures(onDragCancel = { delta = Offset.Zero }, onDragEnd = {
-            val movement = delta
-            delta = Offset.Zero
-            if (movement.getDistance() >= 56.dp.toPx()) {
-                when {
-                    movement.y > abs(movement.x) -> collapse()
-                    abs(movement.x) <= abs(movement.y) -> return@detectDragGestures
-                    movement.x < 0 -> player.playNext()
-                    else -> player.playPrevious()
+    val tapCover by rememberUpdatedState(toggleFit)
+    fun release() {
+        val offset = dx
+        scope.launch {
+            recoil.snapTo(offset)
+            touching = false
+            recoil.animateTo(0f, spring(dampingRatio = .92f, stiffness = 520f))
+        }
+    }
+    Box(Modifier.fillMaxSize()
+        .then(if (s.reactive) Modifier else Modifier.clickable(role = Role.Button,
+            onClickLabel = if (fit) "Развернуть обложку" else "Обложка целиком") { tapCover() })
+        .pointerInput(t.key) {
+            val velocity = VelocityTracker()
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    velocity.resetTracking()
+                    dx = recoil.value
+                    touching = true
+                },
+                onDragCancel = { release() },
+                onDragEnd = {
+                    val speed = velocity.calculateVelocity().x
+                    val direction = trackSwipe(dx / density, speed / density)
+                    release()
+                    if (direction != 0) {
+                        if (direction > 0) player.playNext() else player.playPrevious()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
                 }
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            ) { change, amount ->
+                velocity.addPosition(change.uptimeMillis, change.position)
+                change.consume()
+                dx += amount
             }
-        }) { change, amount -> change.consume(); delta += amount }
-    }) {
+        }) {
         Box(modifier.fillMaxSize().graphicsLayer {
             clip = true
-            translationX = resting.x * .35f
-            translationY = resting.y.coerceAtLeast(0f) * .35f
+            val offset = if (touching) dx else recoil.value
+            translationX = offset * .42f
+            alpha = 1f - (abs(offset) / size.width.coerceAtLeast(1f)).coerceAtMost(.35f)
         }) {
-            Crossfade(s.reactive, animationSpec = tween(260), label = "Режим обложки") { circular ->
-                if (circular) {
+            Crossfade(if (s.reactive) SleeveMode.Orbit else if (fit) SleeveMode.Fit else SleeveMode.Panorama,
+                animationSpec = tween(240), label = "Режим обложки") { mode ->
+                if (mode != SleeveMode.Panorama) {
                     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)
                         .padding(top = 48.dp, bottom = if (!wide) 96.dp else 8.dp),
                         contentAlignment = Alignment.Center) {
                         val side = minOf(maxWidth, maxHeight).coerceAtLeast(0.dp)
                         Box(Modifier.size(side), contentAlignment = Alignment.Center) {
-                            Artwork(art, Modifier.fillMaxSize(.69f).clip(CircleShape))
-                            Orbit(s, player)
+                            if (mode == SleeveMode.Orbit) {
+                                Artwork(art, Modifier.fillMaxSize(.69f).clip(CircleShape))
+                                Orbit(s, player)
+                            } else Artwork(art, Modifier.fillMaxSize().padding(12.dp), ContentScale.Fit)
                         }
                     }
                 } else {
@@ -190,19 +230,29 @@ private fun Sleeve(t: LocalTrack, art: ArtworkData?, modifier: Modifier, player:
     }
 }
 
+private enum class SleeveMode { Panorama, Fit, Orbit }
+
 @Composable
-private fun Artwork(art: ArtworkData?, modifier: Modifier) {
+private fun Artwork(art: ArtworkData?, modifier: Modifier, scale: ContentScale = ContentScale.Crop) {
     Crossfade(art, modifier, animationSpec = tween(250), label = "Смена обложки") { image ->
         if (image != null) Image(image.bitmap.asImageBitmap(), null, Modifier.fillMaxSize(),
-            contentScale = ContentScale.Crop)
+            contentScale = scale)
     }
 }
 
 @Composable
 private fun Orbit(s: PlayerUiState, player: PlayerController) {
     val accent = Accent
-    val position = player.positionMs.collectAsState()
-    val level = player.peak.collectAsState()
+    val position = player.positionMs.collectAsStateWithLifecycle()
+    val level = remember { Animatable(0f) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, player, s.isPlaying) {
+        if (s.isPlaying) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            player.peak.collect { value ->
+                level.animateTo(value, tween(45, easing = LinearEasing))
+            }
+        } else level.snapTo(0f)
+    }
     val peaks = s.waveformPeaks
     val directions = remember(peaks.size) {
         List(peaks.size) { i ->
@@ -269,12 +319,37 @@ private fun Transport(s: PlayerUiState, t: LocalTrack, player: PlayerController,
     }
 }
 
+// Two halves of the play triangle separate into the pause bars without changing opacity.
+@Composable
+private fun PlaySymbol(playing: Boolean, small: Boolean) {
+    val progress by animateFloatAsState(if (playing) 1f else 0f, tween(210), label = "Пуск")
+    val path = remember { Path() }
+    Canvas(Modifier.size(if (small) 26.dp else 38.dp)
+        .semantics { contentDescription = if (playing) "Пауза" else "Играть" }) {
+        val unit = size.minDimension / 24f
+        val t = progress
+        fun half(left: Float, right: Float, topLeft: Float, topRight: Float) {
+            path.reset()
+            path.moveTo(left * unit, topLeft * unit)
+            path.lineTo(right * unit, topRight * unit)
+            path.lineTo(right * unit, (24f - topRight) * unit)
+            path.lineTo(left * unit, (24f - topLeft) * unit)
+            path.close()
+            drawPath(path, Graphite)
+            drawPath(path, Graphite, style = Stroke(1.7f * unit, join = StrokeJoin.Round))
+        }
+        half(7f - t, 12f - 3f*t, 5f, 8f - 3f*t)
+        half(12f + 3f*t, 19f - t, 8f - 3f*t, 12f - 7f*t)
+    }
+}
+
 @Composable
 private fun PlayKey(playing: Boolean, loading: Boolean, toggle: () -> Unit, small: Boolean = false, compact: Boolean = false) {
     val haptic = LocalHapticFeedback.current
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) .94f else 1f, tween(90), label = "Нажатие")
+    val scale by animateFloatAsState(if (pressed) .92f else 1f,
+        if (pressed) tween(75) else spring(dampingRatio = .65f, stiffness = 680f), label = "Нажатие")
     Box(Modifier.size(if (small) 48.dp else if (compact) 64.dp else 76.dp).graphicsLayer { scaleX = scale; scaleY = scale }
         .clip(CircleShape).background(Accent)
         .clickable(interactionSource = source, indication = LocalIndication.current, role = Role.Button) {
@@ -283,17 +358,14 @@ private fun PlayKey(playing: Boolean, loading: Boolean, toggle: () -> Unit, smal
         }, contentAlignment = Alignment.Center) {
         if (loading) CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "Отменить загрузку" },
             color = Graphite, strokeWidth = 2.dp)
-        else Crossfade(playing, animationSpec = tween(120), label = "Пуск") {
-            Icon(if (it) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                if (it) "Пауза" else "Играть", Modifier.size(if (small) 26.dp else 38.dp), tint = Graphite)
-        }
+        else PlaySymbol(playing, small)
     }
 }
 
 @Composable
 private fun Waveform(position: StateFlow<Long>, duration: Long, peaks: List<Float>,
     ready: Boolean, preview: Float?, onPreview: (Float?) -> Unit, seek: (Float) -> Unit) {
-    val ms = position.collectAsState()
+    val ms = position.collectAsStateWithLifecycle()
     val second by remember(ms) { derivedStateOf { ms.value / 1000 } }
     val fraction = preview ?: if (duration > 0) (second * 1000f / duration).coerceIn(0f, 1f) else 0f
     val color = Accent

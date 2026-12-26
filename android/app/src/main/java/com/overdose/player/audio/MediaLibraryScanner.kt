@@ -24,6 +24,7 @@ object MediaLibraryScanner {
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.DATE_MODIFIED,
+            MediaStore.Audio.Media.YEAR,
             MediaStore.Audio.Media.DATA
         )
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
@@ -38,6 +39,7 @@ object MediaLibraryScanner {
             val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
             val modifiedCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+            val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
             val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
             while (cursor.moveToNext()) {
@@ -68,6 +70,7 @@ object MediaLibraryScanner {
                         durationMs = duration,
                         contentUri = uri,
                         directPath = directPath,
+                        year = cursor.getInt(yearCol),
                         modified = cursor.getLong(modifiedCol)
                     )
                 )
@@ -105,6 +108,7 @@ object MediaLibraryScanner {
         var artist = "Локальный файл"
         var album = ""
         var duration = 0L
+        var year = 0
         runCatching {
             val reader = MediaMetadataRetriever()
             try {
@@ -114,6 +118,7 @@ object MediaLibraryScanner {
                 artist = tag(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: artist
                 album = tag(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
                 duration = tag(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                year = tag(MediaMetadataRetriever.METADATA_KEY_YEAR)?.toIntOrNull() ?: 0
             } finally {
                 reader.release()
             }
@@ -121,7 +126,7 @@ object MediaLibraryScanner {
         return LocalTrack(
             id = mediaId ?: (java.util.UUID.nameUUIDFromBytes(uri.toString().toByteArray()).mostSignificantBits or Long.MIN_VALUE),
             title = title, artist = artist, album = album, formatTag = ext,
-            durationMs = duration.coerceAtLeast(0L), contentUri = uri, key = key.toString()
+            durationMs = duration.coerceAtLeast(0L), contentUri = uri, year = year, key = key.toString()
         )
     }
 
