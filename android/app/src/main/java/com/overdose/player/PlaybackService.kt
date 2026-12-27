@@ -80,7 +80,7 @@ class PlaybackService : Service() {
             var last = 0L
             player.positionMs.collect { ms ->
                 val state = player.uiState.value
-                if (!state.isPlaying || kotlin.math.abs(ms - last) > 1000) publishPosition(state)
+                if (!state.isPlaying || (last == 0L && ms > 0) || kotlin.math.abs(ms - last) > 1000) publishPosition(state)
                 last = ms
             }
         }

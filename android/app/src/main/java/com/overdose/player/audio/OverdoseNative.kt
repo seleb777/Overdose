@@ -1,7 +1,14 @@
 package com.overdose.player.audio
 
-class OverdoseNative(sampleRate: Int = 48000) {
+class OverdoseNative(private val sampleRate: Int = 48000) {
     private var handle: Long = nativeCreate(sampleRate)
+
+    fun startUsb(fd: Int, endpoint: Int, maxPacket: Int) = nativeStartUsb(handle, fd, endpoint, maxPacket)
+    fun stopUsb() = nativeStopUsb(handle)
+    fun usbGain(db: Float) = nativeUsbGain(handle, db)
+    private external fun nativeStartUsb(handle: Long, fd: Int, endpoint: Int, maxPacket: Int): Int
+    private external fun nativeStopUsb(handle: Long)
+    private external fun nativeUsbGain(handle: Long, db: Float)
 
     fun peak() = nativePeak(handle)
     fun failed() = nativeFailed(handle)
@@ -24,8 +31,18 @@ class OverdoseNative(sampleRate: Int = 48000) {
         if (handle != 0L) nativeStopOutput(handle)
     }
 
-    fun loadTrack(path: String): Boolean =
-        if (handle != 0L) nativeLoadTrack(handle, path) else false
+    fun loadTrack(path: String, followSourceRate: Boolean = false): Boolean =
+        if (handle != 0L) nativeLoadTrack(handle, path, if (followSourceRate) 0 else sampleRate) else false
+
+    fun prepareNext(path: String) = nativePrepareNext(handle, path)
+    fun discardStandby() = nativeDiscardStandby(handle)
+    fun armNext() = nativeArmNext(handle)
+    fun takeTransition(cancel: Boolean = false) = nativeTakeTransition(handle, cancel)
+
+    private external fun nativePrepareNext(handle: Long, path: String): Boolean
+    private external fun nativeDiscardStandby(handle: Long)
+    private external fun nativeArmNext(handle: Long): Boolean
+    private external fun nativeTakeTransition(handle: Long, cancel: Boolean): Boolean
 
     fun extractWaveform(path: String, barCount: Int = 72): FloatArray =
         nativeExtractWaveform(path, barCount) ?: floatArrayOf()
@@ -140,7 +157,7 @@ class OverdoseNative(sampleRate: Int = 48000) {
     private external fun nativeStartOutput(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeEnsureOutputStarted(handle: Long, exclusive: Boolean): Boolean
     private external fun nativeStopOutput(handle: Long)
-    private external fun nativeLoadTrack(handle: Long, path: String): Boolean
+    private external fun nativeLoadTrack(handle: Long, path: String, rate: Int): Boolean
     private external fun nativeExtractWaveform(path: String, barCount: Int): FloatArray?
     private external fun nativeSeparateLoadedTrack(handle: Long, qualityTier: Int, cacheDir: String, trackKey: String): Boolean
     private external fun nativePrepareAiMix(handle: Long, path: String): Long

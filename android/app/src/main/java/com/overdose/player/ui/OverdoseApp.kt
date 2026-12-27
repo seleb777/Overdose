@@ -229,9 +229,11 @@ internal fun Tool(icon: ImageVector, label: String, color: Color = Ink, action: 
 }
 
 @Composable
-internal fun TrackText(track: LocalTrack, modifier: Modifier, color: Color = Ink) {
+internal fun TrackText(track: LocalTrack, modifier: Modifier, color: Color = Ink, time: String? = null) {
     Column(modifier) {
         Text(track.title, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
-        Text(track.artist, color = Subtle, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(time ?: track.artist, color = if (time == null) Subtle else Accent,
+            style = if (time == null) LocalTextStyle.current else LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

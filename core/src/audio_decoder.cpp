@@ -163,6 +163,7 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
         }
     } else if (audioFormat == 3u && bitsPerSample == 32u) {
         std::memcpy(outBuffer.samples.data(), rawData.data(), rawData.size());
+        sanitizePcm(outBuffer.samples);
     } else {
         return Result::failure("Unsupported WAV format (format=" + std::to_string(audioFormat) +
                                ", bits=" + std::to_string(bitsPerSample) + ")");
@@ -259,6 +260,7 @@ Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& 
         const ma_result readRes = ma_decoder_read_pcm_frames(&decoder, chunk.data(), kChunkFrames, &framesRead);
         if (framesRead > 0) {
             const std::size_t sampleCount = static_cast<std::size_t>(framesRead) * channels;
+            sanitizePcm({chunk.data(), sampleCount});
             outBuffer.samples.insert(outBuffer.samples.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(sampleCount));
         }
         if (readRes == MA_AT_END || (readRes == MA_SUCCESS && !framesRead)) {
@@ -335,7 +337,7 @@ Result AudioDecoder::extractWaveformPeaks(
                 float peak = 0.0f;
                 for (std::uint32_t ch = 0; ch < channels; ++ch) {
                     const float v = std::fabs(chunk[base + ch]);
-                    if (v > peak) peak = v;
+                    if (std::isfinite(v) && v > peak) peak = v;
                 }
                 sumSq[bar] += static_cast<double>(peak) * static_cast<double>(peak);
                 counts[bar] += 1u;

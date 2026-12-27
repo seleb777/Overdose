@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cmath>
+#include <span>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -41,6 +43,11 @@ struct AudioFormat {
     std::uint16_t channels = 2;
     std::uint16_t bitsPerSample = 32;
 };
+
+// IEEE float WAV can carry NaN and infinity. Keep them out of SRC/filter history.
+inline void sanitizePcm(std::span<float> samples) noexcept {
+    for (float& x : samples) if (!std::isfinite(x)) x = 0.f;
+}
 
 struct AudioBuffer {
     AudioFormat format;

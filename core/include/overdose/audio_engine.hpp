@@ -29,7 +29,7 @@ public:
     void setOutputSampleRate(std::uint32_t sampleRate) noexcept;
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
-    Result loadTrack(const std::filesystem::path& filePath);
+    Result loadTrack(const std::filesystem::path& filePath, bool followSourceRate = false);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
 
@@ -91,9 +91,11 @@ public:
     [[nodiscard]] const StemMixer& stemMixer() const noexcept { return stemMixer_; }
 
     /// Real-time safe audio callback render (try_lock / lock-free ring buffer + 6 ms de-click + speed/pitch-lock).
-    std::size_t render(float* outInterleaved, std::size_t requestedFrames) noexcept;
+    /// Device callbacks pass their actual channel count so a source change cannot overrun the output.
+    std::size_t render(float* outInterleaved, std::size_t requestedFrames, unsigned deviceChannels = 0) noexcept;
 
 private:
+    friend class GaplessPlayer;
     void stopStreamThread() noexcept;
     void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels);
     void ringClear() noexcept;
@@ -103,6 +105,7 @@ private:
     std::size_t ringReadFrames(float* dst, std::size_t frames) noexcept;
     void fillStreamWorkWindow(std::size_t neededFrames) noexcept;
 
+    double alignedGrainStart(bool stream, bool stems, double cursor, double reference, double halfGrain) const noexcept;
     void sampleFrameLocked(bool useStems, double framePos, std::size_t maxFrames, float* outFrame) const noexcept;
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 

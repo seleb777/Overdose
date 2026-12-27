@@ -89,3 +89,9 @@ internal fun Modifier.coverMotion(motion: PlayerMotion) = graphicsLayer {
     clip = fold > 0f
     if (clip) shape = RoundedCornerShape((8 * fold).dp)
 }
+
+// Use total displacement so reversing a drag at either endpoint restores the original time.
+internal fun miniSeekPosition(startMs: Long, dx: Float, width: Int, durationMs: Long): Long {
+    if (width <= 0 || durationMs <= 0) return startMs
+    return (startMs + (dx.toDouble() / width * durationMs).toLong()).coerceIn(0L, durationMs)
+}

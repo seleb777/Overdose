@@ -1,7 +1,14 @@
 #include "overdose/audio_engine.hpp"
+#include "overdose/gapless_player.hpp"
 #include "overdose/audio_output.hpp"
+#include "../android/jni/usb_pcm.hpp"
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -338,7 +345,6 @@ void testStreamIntegrity() {
         }
         expect(got == 512 && near(out[1022], -.5f) && e.cursorFrame() == 30512, "No stale PCM after seek");
     }
-#ifdef OVERDOSE_WITH_SOXR
     for (auto rate : {44100, 96000, 192000}) {
         auto src = makeSineBuffer(rate, rate, 1000, .2f);
         expect(overdose::AudioDecoder::writeWavFile(path, src).ok, "SRC fixture");
@@ -355,7 +361,6 @@ void testStreamIntegrity() {
         std::cout << rate << " Hz -> " << count << " frames\n";
         expect(count == 48000 && !e.streamFailed(), "Drain all resampled PCM");
     }
-#endif
     std::filesystem::remove(path);
 }
 
@@ -411,7 +416,243 @@ void testConcurrentControl() {
     std::filesystem::remove(path);
 }
 
+void testInvalidPcm() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose-invalid-samples.wav";
+    auto input = makeConstantBuffer(48000, 4096, .25f);
+    input.samples[1024] = std::numeric_limits<float>::quiet_NaN();
+    input.samples[1025] = std::numeric_limits<float>::infinity();
+    expect(overdose::AudioDecoder::writeWavFile(path, input).ok, "Write float fixture");
+    overdose::AudioEngine e;
+    std::array<float, 4096> pcm{};
+    auto check = [&] {
+        e.play();
+        expect(e.render(pcm.data(), 2048) == 2048, "Render through invalid samples");
+        expect(pcm[1024] == 0 && pcm[1025] == 0 && pcm[1026] == .25f, "Silence only invalid samples");
+        expect(e.peak() == .25f, "Peak must remain finite");
+    };
+    expect(e.loadTrack(path).ok, "Open float stream");
+    check();
+    auto broken = input;
+    broken.samples.pop_back();
+    expect(!e.loadBuffer(std::move(broken)).ok && e.isStreamingMode(), "Reject partial stereo frame");
+    std::array<float, 129> mono{};
+    mono.fill(5.f);
+    expect(!e.render(mono.data(), 128, 1) && mono[128] == 5.f && mono[127] == 0.f &&
+           e.cursorFrame() == 2048, "Device mismatch must not advance or overwrite output");
+    expect(e.loadBuffer(input).ok, "Load float buffer");
+    check();
+    std::vector<float> peaks;
+    expect(overdose::AudioDecoder::extractWaveformPeaks(path, 16, peaks).ok, "Read damaged waveform");
+    for (float v : peaks) expect(std::isfinite(v) && v <= 1.f, "Finite waveform");
+    overdose::AudioBuffer decoded;
+    expect(overdose::AudioDecoder::decodeFile(path, decoded, 2).ok && decoded.samples[1024] == 0,
+           "Finite PCM for separation");
+    expect(overdose::AudioDecoder::decodeWavFile(path, decoded).ok && decoded.samples[1025] == 0,
+           "Finite cached stems");
+    std::filesystem::remove(path);
+}
+
+void testLargeStreamRender() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose-large-block.wav";
+    expect(overdose::AudioDecoder::writeWavFile(path, makeConstantBuffer(48000, 96000, .2f)).ok, "Long fixture");
+    for (bool pitch : {false, true}) {
+        overdose::AudioEngine e;
+        expect(e.loadTrack(path).ok, "Open long stream");
+        e.setPreservePitch(pitch);
+        e.setPlaybackSpeed(2.f);
+        e.play();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::vector<float> out(2 * 65536 + 1, 3.f);
+        std::size_t count = 0;
+        for (int i = 0; i < 200 && e.state() == overdose::PlaybackState::Playing; ++i) {
+            const auto got = e.render(out.data(), 65536);
+            expect(out.back() == 3.f, "Large callback boundary");
+            for (auto j = got * 2; j < 65536 * 2; ++j) expect(out[j] == 0.f, "Zero callback tail");
+            count += got;
+            if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(count == 48000 && e.cursorFrame() == 96000, "Do not stop at work window boundary");
+    }
+    std::filesystem::remove(path);
+}
+
+void testPitchLockContinuity() {
+    const auto path = std::filesystem::temp_directory_path() / "overdose-pitch-lock.wav";
+    auto tone = makeSineBuffer(48000, 48000, 440., .5f);
+    // Opposite polarity catches implementations that collapse to mono for alignment.
+    for (std::size_t i = 1; i < tone.samples.size(); i += 2) tone.samples[i] *= -1;
+    expect(overdose::AudioDecoder::writeWavFile(path, tone).ok, "Pitch lock fixture");
+    for (float speed : {.5f, .75f, 1.25f, 2.f}) {
+        for (int source = 0; source < 3; ++source) {
+            overdose::AudioEngine e;
+            if (source == 0) expect(e.loadTrack(path).ok, "Pitch lock stream");
+            if (source == 1) expect(e.loadBuffer(tone).ok, "Pitch lock buffer");
+            if (source == 2) {
+                overdose::StemPack pack;
+                pack.format = tone.format;
+                pack.stems[0] = tone;
+                pack.ready = true;
+                expect(e.loadStemPack(std::move(pack)).ok, "Pitch lock stems");
+            }
+            e.setPlaybackSpeed(speed);
+            e.setPreservePitch(true);
+            e.play();
+            std::array<float, 384> out{};
+            std::vector<float> left;
+            for (int i = 0; i < 1200 && e.state() == overdose::PlaybackState::Playing; ++i) {
+                const auto n = e.render(out.data(), 192);
+                if (!n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                for (std::size_t j = 0; j < n; ++j) {
+                    expect(near(out[2*j], -out[2*j+1]), "Stereo phase lock");
+                    left.push_back(out[2*j]);
+                }
+            }
+            expect(left.size() == static_cast<std::size_t>(48000 / speed), "Tempo must set exact duration");
+            unsigned cycles = 0;
+            for (std::size_t i = 2400; i < left.size() - 2400; ++i)
+                if (left[i-1] < 0 && left[i] >= 0) ++cycles;
+            const double hz = cycles * 48000. / (left.size() - 4800);
+            expect(std::abs(hz - 440.) < 4., "Preserve pitch on steady tone");
+            for (std::size_t i = 2400; i + 240 < left.size() - 2400; i += 120) {
+                double sum = 0;
+                for (auto j = i; j < i + 240; ++j) sum += left[j] * left[j];
+                expect(std::sqrt(sum / 240) > .30, "Avoid periodic cancellation between overlapping grains");
+            }
+        }
+    }
+    std::filesystem::remove(path);
+}
+
+void testGaplessQueue() {
+    using namespace overdose;
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto first = dir / "overdose-gapless-a.wav";
+    const auto second = dir / "overdose-gapless-b.wav";
+    const auto whole = dir / "overdose-gapless-ab.wav";
+    constexpr std::size_t burst = 192;
+    for (const std::size_t split : {83u, 960u, 1003u}) {
+        auto a = makeConstantBuffer(48000, split, .25f);
+        const auto b = makeConstantBuffer(48000, 997, -.375f);
+        expect(AudioDecoder::writeWavFile(first, a).ok, "Gapless first WAV");
+        expect(AudioDecoder::writeWavFile(second, b).ok, "Gapless second WAV");
+        a.samples.insert(a.samples.end(), b.samples.begin(), b.samples.end());
+        expect(AudioDecoder::writeWavFile(whole, a).ok, "Gapless reference WAV");
+
+        GaplessPlayer queue(48000);
+        AudioEngine reference(48000);
+        expect(queue.active().loadTrack(first).ok && reference.loadTrack(whole).ok, "Load gapless pair");
+        queue.configureEq(true, -4, {0, 3, 0, 0, -6});
+        reference.configureEq(true, -4, {0, 3, 0, 0, -6});
+        queue.active().play();
+        reference.play();
+        expect(queue.prepare(second) && queue.arm(), "Preload following track");
+        expect(!queue.prepare(first), "Never overwrite an armed track");
+        std::vector<float> joined(burst * 2), expected(burst * 2);
+        std::size_t total = 0;
+        int changes = 0;
+        while (total < a.frameCount()) {
+            const auto count = queue.render(joined.data(), burst, 2);
+            expect(count && count == reference.render(expected.data(), burst, 2), "No missing frames");
+            expect(joined == expected, "PCM and EQ history must match the unsplit stream");
+            total += count;
+            if (queue.takeTransition()) {
+                ++changes;
+                expect(total > split && queue.active().cursorFrame() == total - split, "Exact queue cursor");
+                queue.discardStandby();
+            }
+        }
+        expect(changes == 1 && total == a.frameCount(), "One seamless boundary");
+    }
+
+    GaplessPlayer queue(48000);
+    expect(queue.active().loadTrack(first).ok, "Load cancellation test");
+    queue.active().play();
+    expect(queue.prepare(second) && queue.arm(), "Arm cancellation test");
+    expect(!queue.takeTransition(true), "Editing a queue disarms the old entry");
+    expect(!queue.arm(), "Cancelled entry stays cancelled");
+    expect(queue.prepare(second) && !queue.prepare(first.string() + ".missing") && !queue.arm(),
+           "Failed preload cannot replay a stale entry");
+    std::vector<float> out(2048 * 2);
+    expect(queue.render(out.data(), 2048, 2) == 1003 && !queue.takeTransition(), "No stale handoff");
+    queue.discardStandby();
+    expect(queue.active().loadTrack(first).ok, "Reload after cancelled handoff");
+    queue.active().play();
+    expect(queue.prepare(second) && queue.arm(), "Preload before pause");
+    queue.pause();
+    expect(!queue.render(out.data(), burst, 2) && !queue.takeTransition(), "Pause cannot advance the queue");
+    queue.active().play();
+    queue.setPlaybackSpeed(.75f);
+    queue.setPreservePitch(false);
+    expect(queue.render(out.data(), 2048, 2) == 2048 && queue.takeTransition(), "Varispeed handoff");
+    expect(near(queue.active().playbackSpeed(), .75f) && !queue.active().preservePitch(),
+           "Retain tempo settings at a boundary");
+    queue.discardStandby();
+    expect(queue.prepare(first) && queue.arm(), "Reuse the retired decoder");
+    queue.stop();
+    expect(!queue.render(out.data(), burst, 2) && !queue.takeTransition(), "Stop cannot advance the queue");
+    queue.discardStandby();
+
+    // Recycle both decoders while the output device continues requesting buffers.
+    std::atomic<bool> done{false};
+    std::thread callback([&] {
+        std::array<float, 2 * burst> pcm{};
+        while (!done) {
+            queue.render(pcm.data(), burst, 2);
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+    });
+    for (unsigned i = 0; i < 10; ++i) {
+        queue.pause();
+        expect(queue.active().loadTrack(whole).ok && queue.prepare(second), "Reload both decoders");
+        queue.setPlaybackSpeed(1.f);
+        queue.active().play();
+        expect(queue.arm(), "Arm while output is running");
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!queue.takeTransition()) {
+            expect(std::chrono::steady_clock::now() < limit, "Handoff timeout");
+            std::this_thread::yield();
+        }
+        queue.discardStandby();
+        expect(!queue.takeTransition(), "A handoff is reported once");
+    }
+    done = true;
+    callback.join();
+    std::filesystem::remove(first);
+    std::filesystem::remove(second);
+    std::filesystem::remove(whole);
+}
+
+void testUsbPcm() {
+    for (unsigned rate : {16000u, 32000u, 44100u, 48000u, 96000u, 192000u, 384000u}) {
+        overdose::usb::PacketClock clock{rate};
+        unsigned frames = 0;
+        for (unsigned i = 0; i < 8000; ++i) {
+            const auto packet = clock.next();
+            expect(packet * 6 <= 288, "USB packet fits the stereo 24-bit endpoint");
+            frames += packet;
+            expect(frames == (i + 1) * rate / 8000, "USB packet clock must not drift");
+        }
+        expect(frames == rate, "USB frames per second");
+    }
+    // At unity gain every signed 24-bit PCM word must survive the float32 path.
+    std::uint8_t out[3]{};
+    for (int v = -8388608; v < 8388608; ++v) {
+        overdose::usb::pack24(out, static_cast<float>(v) / 8388608.f);
+        const auto word = out[0] | (out[1] << 8) | (out[2] << 16);
+        expect(word == (v & 0xFFFFFF), "Exact PCM24 packing");
+    }
+    overdose::usb::pack24(out, 1.5f);
+    expect(out[2] == 127 && out[1] == 255 && out[0] == 255, "Positive PCM24 clamp");
+    overdose::usb::pack24(out, std::numeric_limits<float>::quiet_NaN());
+    expect(!(out[0] | out[1] | out[2]), "Invalid samples must be silent");
+}
+
 int main() {
+    testUsbPcm();
+    testGaplessQueue();
+    testPitchLockContinuity();
+    testInvalidPcm();
+    testLargeStreamRender();
     testSpeedTransitionAndPause();
     testConcurrentControl();
     testEqualizer();

@@ -1,4 +1,5 @@
 package com.overdose.player.audio
+import com.overdose.player.BuildConfig
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -73,7 +74,7 @@ object AiStemEngine {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.4.0 (Android)")
+                setRequestProperty("User-Agent", "OverdosePlayer/${BuildConfig.VERSION_NAME} (Android)")
             }
             val request = conn
             var accepted = false

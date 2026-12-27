@@ -19,6 +19,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.stateDescription
 import kotlin.math.*
 import androidx.compose.material.icons.Icons
@@ -30,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -51,15 +53,66 @@ internal fun MiniPlayer(s: PlayerUiState, t: LocalTrack, player: PlayerControlle
     art: ArtworkData?, motion: PlayerMotion, finish: (Boolean) -> Unit, expand: () -> Unit) {
     val position = player.positionMs.collectAsStateWithLifecycle()
     val accent = Accent
-    Row(Modifier.fillMaxWidth().background(Panel).clickable(onClick = expand)
-        .playerDrag(motion, true, finish)
+    val duration = s.durationMs
+    val seekable = duration > 0 && !s.isLoading
+    var preview by remember(t.key, duration, seekable) { mutableStateOf<Long?>(null) }
+    val previewSecond by remember(t.key, duration, seekable) {
+        derivedStateOf { preview?.div(1000L) }
+    }
+    var width by remember { mutableIntStateOf(0) }
+    // A long track can receive several position ticks before its bar advances one pixel.
+    val playedPixels by remember(position, duration) {
+        derivedStateOf {
+            (width * (position.value.toDouble() / duration.coerceAtLeast(1)).coerceIn(0.0, 1.0)).roundToInt()
+        }
+    }
+    val scrub = if (!seekable) Modifier else Modifier
+        .semantics {
+            customActions = listOf(
+                CustomAccessibilityAction("Назад на 10 секунд") { player.seekToMs(position.value - 10000); true },
+                CustomAccessibilityAction("Вперёд на 10 секунд") { player.seekToMs(position.value + 10000); true }
+            )
+        }
+        .pointerInput(t.key, duration) {
+            var start = 0L
+            var distance = 0f
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    start = position.value
+                    distance = 0f
+                },
+                onDragCancel = { preview = null },
+                onDragEnd = {
+                    preview?.let(player::seekToMs)
+                    preview = null
+                }
+            ) { change, dx ->
+                change.consume()
+                distance += dx
+                preview = miniSeekPosition(start, distance, size.width, duration)
+            }
+        }
+    Row(Modifier.fillMaxWidth().onSizeChanged { width = it.width }.graphicsLayer().background(Panel)
+        .clickable(role = Role.Button, onClickLabel = "Открыть плеер", onClick = expand)
+        .playerDrag(motion, true, finish).then(scrub)
         .drawBehind {
-            if (s.durationMs > 0) drawRect(accent, size = Size(
-                size.width * (position.value.toFloat() / s.durationMs).coerceIn(0f, 1f), 2.dp.toPx()))
+            if (duration <= 0) return@drawBehind
+            val x = preview?.let { size.width * it / duration } ?: playedPixels.toFloat()
+            val y = 2.dp.toPx()
+            val stroke = if (preview == null) 2.dp.toPx() else 4.dp.toPx()
+            drawLine(Muted.copy(.32f), Offset(0f, y), Offset(size.width, y), stroke)
+            drawLine(accent, Offset(0f, y), Offset(x, y), stroke)
+            if (preview != null) drawCircle(accent, 4.dp.toPx(), Offset(x, y))
         }.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Cover(art, Modifier.size(48.dp))
-        TrackText(t, Modifier.weight(1f).padding(horizontal = 12.dp))
+        val total = remember(duration) { formatTimeMs(duration) }
+        Crossfade(t, Modifier.weight(1f).padding(horizontal = 12.dp),
+            animationSpec = tween(160), label = "Трек мини-плеера") { song ->
+            TrackText(song, Modifier.fillMaxWidth(), time = previewSecond?.let {
+                "${formatTimeMs(it * 1000L)} / $total"
+            })
+        }
         PlayKey(s.isPlaying, s.isLoading, player::togglePlayPause, small = true)
         Tool(Icons.Rounded.SkipNext, "Следующий", action = player::playNext)
     }
@@ -321,7 +374,12 @@ private fun Transport(s: PlayerUiState, t: LocalTrack, player: PlayerController,
 
 // Two halves of the play triangle separate into the pause bars without changing opacity.
 @Composable
-private fun PlaySymbol(playing: Boolean, small: Boolean) {
+internal fun PlaySymbol(playing: Boolean, small: Boolean, loading: Boolean) {
+    if (loading) {
+        CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "Отменить загрузку" },
+            color = Graphite, strokeWidth = 2.dp)
+        return
+    }
     val progress by animateFloatAsState(if (playing) 1f else 0f, tween(210), label = "Пуск")
     val path = remember { Path() }
     Canvas(Modifier.size(if (small) 26.dp else 38.dp)
@@ -356,9 +414,7 @@ private fun PlayKey(playing: Boolean, loading: Boolean, toggle: () -> Unit, smal
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             toggle()
         }, contentAlignment = Alignment.Center) {
-        if (loading) CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "Отменить загрузку" },
-            color = Graphite, strokeWidth = 2.dp)
-        else PlaySymbol(playing, small)
+        PlaySymbol(playing, small, loading)
     }
 }
 

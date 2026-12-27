@@ -27,6 +27,7 @@ class PlayerController(private val app: Application) {
     private val engineLock = Mutex()
     private val manager = app.getSystemService(AudioManager::class.java)
     private val native = OverdoseNative(48000)
+    private val usb = UsbDac(app, native)
     private val store = CollectionStore(app)
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private var trackLoadJob: Job? = null
@@ -37,6 +38,8 @@ class PlayerController(private val app: Application) {
     private var pickJob: Job? = null
     private var scanJob: Job? = null
     private var ticker: Job? = null
+    private var preload: Job? = null
+    private var prepared: Pair<LocalTrack, String>? = null
     private var loaded = false
     private var activeReadablePath: String? = null
     private var hasFocus = false
@@ -46,7 +49,7 @@ class PlayerController(private val app: Application) {
         amoled = prefs.getBoolean("amoled", false),
         reactive = prefs.getBoolean("reactive", false),
         dynamicColor = prefs.getBoolean("dynamic", true),
-        exclusiveMode = prefs.getBoolean("exclusive", false),
+        exclusiveMode = prefs.getBoolean("strictUsb", false),
         favorites = store.favorites(), playlists = store.playlists(),
         eqEnabled = prefs.getBoolean("eq", false),
         preamp = prefs.getFloat("preamp", 0f),
@@ -96,26 +99,87 @@ class PlayerController(private val app: Application) {
         if (!motion || !value) _peak.value = 0f
     }
 
+    private fun loadTrackDetails(path: String) {
+        waveformJob?.cancel()
+        waveformJob = scope.launch {
+            val peaks = withContext(waveReader) { native.extractWaveform(path, 96).toList() }
+            _uiState.update { it.copy(waveformPeaks = peaks) }
+        }
+        fetchLyricsForCurrentTrack(online = false)
+    }
+
+    // Only the main dispatcher publishes a prepared decoder. Cancellation while
+    // opening a file cannot arm an obsolete entry after an edit or manual skip.
+    private fun preloadNext(state: PlayerUiState) {
+        if (preload != null || stemSeparationJob?.isActive == true) return
+        val next = state.queue.adjacent(state.currentTrack ?: return, 1, false) ?: return
+        if (next.contentUri == Uri.EMPTY) return
+        preload = scope.launch {
+            val path = withContext(serial) {
+                val file = runCatching { MediaLibraryScanner.resolveNativeReadablePath(app, next) }.getOrNull()
+                ensureActive()
+                file?.takeIf(native::prepareNext)
+            } ?: return@launch
+            if (native.armNext()) prepared = next to path
+        }
+    }
+
+    private fun syncTransition(cancel: Boolean = false): Boolean {
+        if (preload == null) return false
+        if (cancel) preload?.cancel()
+        val entry = prepared
+        if (!cancel && entry == null) return false
+        val changed = native.takeTransition(cancel)
+        if (cancel || changed) {
+            preload = null
+            prepared = null
+            scope.launch(serial) { native.discardStandby() }
+        }
+        if (!changed || entry == null) return false
+        val (track, path) = entry
+        activeReadablePath = path
+        val rate = native.outputSampleRate().coerceAtLeast(1)
+        val duration = native.totalFrames() * 1000 / rate
+        native.applyStemPreset(StemPresetUi.ORIGINAL.id)
+        _positionMs.value = native.cursorFrame() * 1000 / rate
+        _uiState.update { it.copy(currentTrack = track, sourceSampleRate = native.sourceSampleRate(),
+            durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
+            waveformPeaks = emptyList(), lyrics = LyricsState(), stemsReady = false,
+            isStemModeActive = false, isSeparatingStems = false, separationStage = "",
+            separationProgress = 0f, activePreset = StemPresetUi.ORIGINAL, stems = defaultStems()) }
+        loadTrackDetails(path)
+        return true
+    }
+
     private fun monitor() {
         ticker?.cancel()
         ticker = scope.launch {
+            var startupPolls = 0
             while (isActive && uiState.value.isPlaying) {
+                syncTransition()
                 val state = uiState.value
                 _positionMs.value = native.cursorFrame() * 1000 / state.outputSampleRate.coerceAtLeast(1)
                 val meter = visible && state.reactive && motionAllowed && _peak.subscriptionCount.value > 0
                 if (meter) _peak.value = native.peak()
                 if (!native.isPlaying() || !native.outputRunning()) {
+                    if (syncTransition()) continue
                     val next = state.queue.adjacent(state.currentTrack ?: break, 1, false)
                     when {
                         native.failed() -> fail("Ошибка декодирования")
-                        !native.outputRunning() -> fail("Аудиоустройство отключено")
+                        !native.outputRunning() -> {
+                            if (state.exclusiveMode) setUsbGain(-40f)
+                            fail("Аудиоустройство отключено")
+                        }
                         next != null -> playTrack(next, state.queue)
                         else -> pause()
                     }
                     break
                 }
                 val remaining = state.durationMs - _positionMs.value
+                // Avoid keeping a second decoder awake for an entire album track.
+                if (remaining <= 15_000 * state.playbackSpeed) preloadNext(state)
                 delay(when {
+                    _positionMs.value == 0L && visible && startupPolls++ < 80 -> 12L
                     remaining in 1..600 -> 25L
                     !visible -> 300L
                     followingLyrics -> 32L
@@ -184,6 +248,13 @@ class PlayerController(private val app: Application) {
         stemSeparationJob?.cancel()
         ticker?.cancel()
         native.pause()
+        if (preload != null) {
+            preload?.cancel()
+            preload = null
+            native.takeTransition(cancel = true)
+            prepared = null
+            scope.launch(serial) { native.discardStandby() }
+        }
         loaded = false
         activeReadablePath = null
         _positionMs.value = 0
@@ -201,18 +272,20 @@ class PlayerController(private val app: Application) {
                 val path = withContext(serial) {
                     engineLock.withLock {
                         ensureActive()
+                        usb.close()
                         if (demo) {
                             check(native.loadDemoStems())
                             null
                         } else {
                             val file = checkNotNull(MediaLibraryScanner.resolveNativeReadablePath(app, track))
                             ensureActive()
-                            check(native.loadTrack(file))
+                            check(native.loadTrack(file, uiState.value.exclusiveMode))
                             file
                         }
                     }
                 }
                 loaded = true
+                with(uiState.value) { native.configureEq(eqEnabled, preamp, bands) }
                 activeReadablePath = path
                 native.applyStemPreset(StemPresetUi.ORIGINAL.id)
                 val duration = native.totalFrames() * 1000 / native.outputSampleRate().coerceAtLeast(1)
@@ -220,13 +293,7 @@ class PlayerController(private val app: Application) {
                     durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
                     isStemModeActive = demo, stemsReady = demo) }
                 startPlayback()
-                if (path != null) {
-                    waveformJob = scope.launch {
-                        val peaks = withContext(waveReader) { native.extractWaveform(path, 96).toList() }
-                        _uiState.update { it.copy(waveformPeaks = peaks) }
-                    }
-                    if (lyricsJob?.isActive != true) fetchLyricsForCurrentTrack(online = false)
-                }
+                if (path != null) loadTrackDetails(path)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -236,6 +303,13 @@ class PlayerController(private val app: Application) {
     }
 
     private suspend fun startPlayback() {
+        val device = try {
+            if (uiState.value.exclusiveMode) usb.requestDevice() else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return fail(e.message ?: "Нет доступа к USB-ЦАП")
+        }
         if (!hasFocus) {
             hasFocus = manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (!hasFocus) return fail("Другое приложение удерживает аудиофокус")
@@ -245,10 +319,22 @@ class PlayerController(private val app: Application) {
         } catch (_: Exception) {
             return fail("Не удалось запустить службу воспроизведения")
         }
-        val exclusive = uiState.value.exclusiveMode
-        val output = withContext(serial) {
-            if (native.ensureOutputStarted(exclusive)) native.outputDeviceName() else null
-        } ?: return fail("Не удалось открыть аудиовыход")
+        val output = try {
+            withContext(serial) {
+                if (device != null) {
+                    native.usbGain(uiState.value.usbGainDb)
+                    usb.open(device)
+                } else {
+                    usb.close()
+                    check(native.ensureOutputStarted(false)) { "Не удалось открыть аудиовыход" }
+                    native.outputDeviceName()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return fail(e.message ?: "Не удалось открыть аудиовыход")
+        }
         native.play()
         _uiState.update { it.copy(isPlaying = true, isLoading = false,
             outputSampleRate = native.outputSampleRate(), outputDeviceName = output, statusMessage = null) }
@@ -260,13 +346,17 @@ class PlayerController(private val app: Application) {
         ticker?.cancel()
         trackLoadJob?.cancel()
         native.pause()
+        syncTransition(cancel = true)
         if (abandon && hasFocus) {
             manager.abandonAudioFocusRequest(focus)
             hasFocus = false
         }
         _peak.value = 0f
         _uiState.update { it.copy(isPlaying = false, isLoading = false, outputDeviceName = "Выход закрыт") }
-        scope.launch(serial) { native.stopOutput() }
+        scope.launch(serial) {
+            usb.close()
+            native.stopOutput()
+        }
     }
 
     fun resume() {
@@ -282,6 +372,7 @@ class PlayerController(private val app: Application) {
     fun togglePlayPause() = if (uiState.value.isPlaying || uiState.value.isLoading) pause() else resume()
     fun seekToFraction(fraction: Float) {
         if (!loaded) return
+        syncTransition()
         val total = native.totalFrames()
         if (total <= 0L) return
         val targetFrame = (total * fraction.coerceIn(0f, 1f)).toLong()
@@ -292,6 +383,7 @@ class PlayerController(private val app: Application) {
 
     fun seekToMs(targetMs: Long) {
         if (!loaded) return
+        syncTransition()
         val sr = native.outputSampleRate().coerceAtLeast(1)
         val bounded = targetMs.coerceIn(0L, uiState.value.durationMs)
         native.seekFrame(bounded * sr / 1000L)
@@ -313,12 +405,14 @@ class PlayerController(private val app: Application) {
     fun playNext() = move(1)
     fun playPrevious() = move(-1)
     private fun move(delta: Int) {
+        syncTransition()
         val state = uiState.value
         val current = state.currentTrack ?: return
         state.queue.adjacent(current, delta, true)?.let { playTrack(it, state.queue) }
     }
 
     fun enqueue(track: LocalTrack, next: Boolean) {
+        syncTransition(cancel = true)
         val s = uiState.value
         if (s.currentTrack == null) return playTrack(track, listOf(track))
         if (track.key == s.currentTrack.key) return
@@ -328,6 +422,7 @@ class PlayerController(private val app: Application) {
     }
 
     fun removeFromQueue(track: LocalTrack) {
+        syncTransition(cancel = true)
         _uiState.update { if (track != it.currentTrack) it.copy(queue = it.queue - track) else it }
     }
 
@@ -363,14 +458,17 @@ class PlayerController(private val app: Application) {
 
     fun toggleExclusiveMode() {
         val next = !uiState.value.exclusiveMode
-        prefs.edit().putBoolean("exclusive", next).apply()
-        _uiState.update { it.copy(exclusiveMode = next) }
-        if (uiState.value.isPlaying) {
-            ticker?.cancel()
-            native.pause()
-            _uiState.update { it.copy(isLoading = true, isPlaying = false) }
-            trackLoadJob = scope.launch { startPlayback() }
-        }
+        // A direct DAC may bypass Android volume. Never switch live or
+        // silently promote the legacy Oboe preference to the new route.
+        pause()
+        prefs.edit().putBoolean("strictUsb", next).apply()
+        _uiState.update { it.copy(exclusiveMode = next, usbGainDb = -40f) }
+    }
+
+    fun setUsbGain(db: Float) {
+        val value = db.coerceIn(-60f, 0f)
+        native.usbGain(value)
+        _uiState.update { it.copy(usbGainDb = value) }
     }
 
     fun selectStemQuality(quality: StemQualityUi) {
@@ -431,6 +529,7 @@ class PlayerController(private val app: Application) {
     }
 
     fun separateCurrentTrack() {
+        syncTransition()
         val track = _uiState.value.currentTrack
         if (track == null || track.id == -99L || uiState.value.isLoading) {
             _uiState.update { it.copy(statusMessage = "Сначала выбери реальный трек") }
@@ -453,6 +552,7 @@ class PlayerController(private val app: Application) {
             return
         }
 
+        if (syncTransition(cancel = true)) return
         stemSeparationJob?.cancel()
         stemSeparationJob = scope.launch(Dispatchers.Default) {
             engineLock.withLock {

@@ -5,6 +5,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TideInteractionTest {
+    @Test fun miniPlayerSeeksRelativeToDragStart() {
+        assertEquals(75_000L, miniSeekPosition(45_000, 90f, 360, 120_000))
+        assertEquals(15_000L, miniSeekPosition(45_000, -180f, 720, 120_000))
+        assertEquals(0L, miniSeekPosition(45_000, -350f, 360, 120_000))
+        assertEquals(120_000L, miniSeekPosition(45_000, 350f, 360, 120_000))
+        assertEquals(45_000L, miniSeekPosition(45_000, 0f, 360, 120_000))
+        assertEquals(45_000L, miniSeekPosition(45_000, 90f, 0, 120_000))
+    }
+
     @Test fun deliberateAndFlickGestures() {
         assertTrue(shouldCollapse(.23f, 600f, 20f))
         assertTrue(shouldCollapse(.05f, 600f, 900f))

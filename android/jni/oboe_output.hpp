@@ -1,6 +1,6 @@
 #pragma once
 
-#include "overdose/audio_engine.hpp"
+#include "overdose/gapless_player.hpp"
 #include "overdose/audio_output.hpp"
 
 #include <oboe/Oboe.h>
@@ -16,7 +16,7 @@ class OboeAudioOutput final : public IAudioOutput,
                               public oboe::AudioStreamDataCallback,
                               public oboe::AudioStreamErrorCallback {
 public:
-    OboeAudioOutput() = default;
+    explicit OboeAudioOutput(GaplessPlayer& player) : player_(player) {}
     ~OboeAudioOutput() override;
 
     Result start(AudioEngine& engine, const AudioOutputConfig& config) override;
@@ -40,7 +40,7 @@ private:
 
     mutable std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
-    std::atomic<AudioEngine*> engine_{nullptr};
+    GaplessPlayer& player_;
     AudioOutputConfig lastConfig_{};
     std::atomic<bool> running_{false};
     std::atomic<std::uint32_t> activeSampleRate_{0};

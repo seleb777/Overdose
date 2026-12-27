@@ -77,6 +77,7 @@ data class PlayerUiState(
     val hasNeonSimd: Boolean = false,
     val outputDeviceName: String = "Выход закрыт",
     val exclusiveMode: Boolean = false,
+    val usbGainDb: Float = -40f,
     val playbackSpeed: Float = 1.0f,
     val preservePitch: Boolean = true,
     val isStemModeActive: Boolean = false,

@@ -45,7 +45,7 @@ struct DesktopAudioOutput::Impl {
             std::memset(outFloat, 0, static_cast<std::size_t>(frameCount) * device->playback.channels * sizeof(float));
             return;
         }
-        self->engine->render(outFloat, static_cast<std::size_t>(frameCount));
+        self->engine->render(outFloat, static_cast<std::size_t>(frameCount), device->playback.channels);
     }
 };
 

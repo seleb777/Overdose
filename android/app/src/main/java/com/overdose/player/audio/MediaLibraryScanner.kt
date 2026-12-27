@@ -9,6 +9,8 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 object MediaLibraryScanner {
     private val supportedExtensions = setOf("flac", "mp3", "wav", "ogg")
@@ -134,7 +136,7 @@ object MediaLibraryScanner {
      * Resolves a track to a readable local filesystem path for native C++ miniaudio decoding.
      * Falls back to copying from ContentResolver into app cache for Android 13-17 scoped storage.
      */
-    fun resolveNativeReadablePath(context: Context, track: LocalTrack): String? {
+    suspend fun resolveNativeReadablePath(context: Context, track: LocalTrack): String? {
         val direct = track.directPath
         if (!direct.isNullOrBlank()) {
             val file = File(direct)
@@ -149,7 +151,15 @@ object MediaLibraryScanner {
         val dest = File(dir, "track_${track.id}.pcm-source")
         return try {
             context.contentResolver.openInputStream(track.contentUri)?.use { input ->
-                FileOutputStream(tmp).use { output -> input.copyTo(output, bufferSize = 65536) }
+                FileOutputStream(tmp).use { output ->
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val size = input.read(buffer)
+                        if (size < 0) break
+                        output.write(buffer, 0, size)
+                    }
+                }
             } ?: return null
             if (tmp.length() > 0 && tmp.renameTo(dest)) dest.absolutePath else null
         } finally {

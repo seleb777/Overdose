@@ -17,6 +17,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.pager.HorizontalPager
@@ -127,7 +131,7 @@ internal fun Library(
             }
             if (home && rows.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column {
-                    Highlights(rows, play)
+                    Highlights(rows, state, player::togglePlayPause, play)
                     Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("Все треки", style = Heading, color = Ink)
                         Text(rows.size.toString(), Modifier.weight(1f).padding(start = 8.dp), color = Subtle, style = Figures)
@@ -235,26 +239,59 @@ private fun Tabs(labels: List<String>, current: String, onSelect: (String) -> Un
 }
 
 @Composable
-private fun Highlights(rows: List<LocalTrack>, play: (LocalTrack, List<LocalTrack>) -> Unit) {
+private fun Highlights(
+    rows: List<LocalTrack>, state: PlayerUiState, toggle: () -> Unit,
+    play: (LocalTrack, List<LocalTrack>) -> Unit
+) {
     val count = minOf(rows.size, 8)
     val pager = rememberPagerState { count }
-    HorizontalPager(pager, Modifier.fillMaxWidth().heightIn(max = 288.dp).aspectRatio(1.55f),
-        pageSpacing = 12.dp, key = { rows[it].key }) { index ->
-        val track = rows[index]
-        Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp))
-            .clickable(role = Role.Button) { play(track, rows) }) {
-            Cover(artwork(track, 640), Modifier.fillMaxSize())
-            Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
-                Color.Black.copy(.67f), Color.Black.copy(.16f), Color.Black.copy(.9f)))).padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Недавно добавлены", color = Ink, fontSize = 14.sp, modifier = Modifier.weight(1f),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${index + 1} / $count", color = Ink, style = Figures)
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
+        val compact = maxWidth < 300.dp || density.fontScale > 1.15f
+        val titleSize = if (compact) 20.sp else 24.sp
+        val titleLine = if (compact) 26.sp else 30.sp
+        // Reserve room for two title lines even on narrow screens with large text.
+        val minHeight = with(density) { 48.dp + 20.sp.toDp() + titleLine.toDp() * 2 + 24.sp.toDp() }
+        val height = (maxWidth / 1.55f).coerceAtMost(288.dp).coerceAtLeast(minHeight)
+        HorizontalPager(pager, Modifier.fillMaxWidth().height(height),
+            pageSpacing = 12.dp, key = { rows[it].key }) { index ->
+            val track = rows[index]
+            val active = track.key == state.currentTrack?.key
+            val loading = active && state.isLoading
+            val playing = active && state.isPlaying
+            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp))
+                .semantics { stateDescription = "${index + 1} из $count" }
+                .clickable(role = Role.Button) { if (active) toggle() else play(track, rows) }) {
+                Cover(artwork(track, 640), Modifier.fillMaxSize())
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                    0f to Color.Black.copy(.74f), .38f to Color.Black.copy(if (compact || track.title.length > 16) .46f else .12f),
+                    .72f to Color.Black.copy(.64f), 1f to Color.Black.copy(.92f))))
+                Row(Modifier.align(Alignment.BottomStart).padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(track.title, style = Display.copy(fontSize = titleSize, lineHeight = titleLine),
+                            color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(track.artist, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Box(Modifier.size(40.dp).background(if (active) Accent else Ink, CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        PlaySymbol(playing, small = true, loading = loading)
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                Text(track.title, style = Display.copy(fontSize = 24.sp, lineHeight = 30.sp), color = Ink,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(track.artist, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (compact) "Недавние" else "Недавно добавлены", color = Ink, fontSize = 14.sp, lineHeight = 20.sp,
+                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (count > 1) Canvas(Modifier.padding(start = 8.dp).size((count * 12).dp, 16.dp)) {
+                val step = 12.dp.toPx()
+                val current = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, count - 1f)
+                repeat(count) { i ->
+                    drawCircle(Ink.copy(.52f), 2.dp.toPx(), Offset((i + .5f) * step, center.y))
+                }
+                val x = (current + .5f) * step
+                drawLine(Ink, Offset(x - 4.dp.toPx(), center.y), Offset(x + 4.dp.toPx(), center.y),
+                    4.dp.toPx(), StrokeCap.Round)
             }
         }
     }

@@ -236,7 +236,7 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
             else -> "Интерполяция → ${rate(output)}"
         },
         "Эквалайзер" to if (s.eqEnabled) "5 полос • ${s.preamp} дБ" else "Обход",
-        "Поток Oboe" to if (s.isPlaying) "${s.outputDeviceName} • ${rate(output)}" else s.outputDeviceName
+        "Выход" to if (s.isPlaying) "${s.outputDeviceName} • ${rate(output)}" else s.outputDeviceName
     )
     path.forEachIndexed { index, (title, value) ->
         Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -248,9 +248,18 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
         }
     }
     Spacer(Modifier.height(16.dp))
-    Toggle("Запрашивать эксклюзивный выход", s.exclusiveMode) { player.toggleExclusiveMode() }
-    Text("При отказе используется общий поток. Частота потока не подтверждает частоту ЦАП или кодек Bluetooth.",
-        color = Subtle, fontSize = 14.sp)
+    Toggle("Эксклюзивный USB-ЦАП", s.exclusiveMode) { player.toggleExclusiveMode() }
+    if (s.exclusiveMode) {
+        Text("Только прямой USB. Системная громкость может не действовать. Перед запуском убавьте звук на ЦАП.",
+            color = Subtle, fontSize = 14.sp)
+        Fader("USB", s.usbGainDb, -60f..0f,
+            if (s.usbGainDb <= -60f) "Тишина" else "${s.usbGainDb.toInt()} дБ") {
+            player.setUsbGain(it.roundToInt().toFloat())
+        }
+    } else {
+        Text("Обычный выход через Android. Для прямого USB нужен синхронный USB Audio 2.0 с PCM 24 бит.",
+            color = Subtle, fontSize = 14.sp)
+    }
 }
 
 @Composable

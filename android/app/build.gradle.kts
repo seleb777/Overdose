@@ -13,8 +13,8 @@ android {
         applicationId = "com.overdose.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.0"
+        versionCode = 12
+        versionName = "0.7.1"
 
         ndk {
             abiFilters += listOf(providers.gradleProperty("overdoseAbi").orElse("arm64-v8a").get())
@@ -65,6 +65,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     externalNativeBuild {

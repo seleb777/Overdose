@@ -100,6 +100,7 @@ if(OVERDOSE_BUILD_ANDROID_JNI OR ANDROID)
 
     add_library(overdose_jni SHARED
         android/jni/oboe_output.cpp
+        android/jni/usb_output.cpp
         android/jni/overdose_jni.cpp
     )
     target_include_directories(overdose_jni PRIVATE android/jni)

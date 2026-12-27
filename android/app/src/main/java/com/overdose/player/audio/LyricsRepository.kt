@@ -1,4 +1,5 @@
 package com.overdose.player.audio
+import com.overdose.player.BuildConfig
 
 import android.content.Context
 import org.json.JSONObject
@@ -97,7 +98,7 @@ object LyricsRepository {
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.7.0 (Android)")
+                setRequestProperty("User-Agent", "OverdosePlayer/${BuildConfig.VERSION_NAME} (Android)")
             }
 
             val body = try {

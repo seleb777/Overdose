@@ -6,6 +6,7 @@ set(OVERDOSE_CORE_SOURCES
     src/stem_mixer.cpp
     src/stem_separator.cpp
     src/audio_engine.cpp
+    src/gapless_player.cpp
 )
 
 if(OVERDOSE_ENABLE_DESKTOP_AUDIO)
