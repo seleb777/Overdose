@@ -205,7 +205,7 @@ Result separateSpectralStft(
     const std::size_t fftSize = (tier == StemQualityTier::Studio) ? 2048u : 1024u;
     const std::size_t hopSize = (tier == StemQualityTier::Studio) ? (fftSize / 4u) : (fftSize / 2u);
     const std::size_t numBins = fftSize / 2u + 1u;
-    const float olaNorm = (tier == StemQualityTier::Studio) ? (1.0f / 1.5f) : 1.0f; // Hann^2 OLA gain
+    const float olaNorm = (tier == StemQualityTier::Studio) ? 0.5f : 1.0f; // sqrt-Hann analysis and synthesis
 
     if (onProgress) {
         onProgress(0.05f, tier == StemQualityTier::Studio

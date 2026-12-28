@@ -2,9 +2,11 @@
 
 #include "overdose/audio_engine.hpp"
 #include "overdose/audio_output.hpp"
+#include "overdose/spectrum.hpp"
 
 #include <oboe/Oboe.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -27,6 +29,9 @@ public:
     [[nodiscard]] std::uint32_t activeSampleRate() const noexcept override;
     [[nodiscard]] std::string activeDeviceName() const override;
 
+    std::array<int32_t, 7> metrics() const;
+    Spectrum::Levels spectrum() noexcept { return meter_.read(activeSampleRate()); }
+
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,
         void* audioData,
@@ -40,10 +45,11 @@ private:
 
     mutable std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
-    AudioEngine* engine_ = nullptr;
+    std::atomic<AudioEngine*> engine_{nullptr};
     AudioOutputConfig lastConfig_{};
     std::atomic<bool> running_{false};
     std::atomic<std::uint32_t> activeSampleRate_{0};
+    Spectrum meter_;
 };
 
 } // namespace overdose

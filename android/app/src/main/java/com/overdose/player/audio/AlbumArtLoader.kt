@@ -13,22 +13,32 @@ import kotlinx.coroutines.withContext
 
 data class ArtworkData(
     val bitmap: Bitmap,
+    val backdrop: Bitmap?,
     val ambientColor: Color
 )
 
 object AlbumArtLoader {
-    private val cache = object : LruCache<Long, ArtworkData>(36) {}
+    private val cache = object : LruCache<Pair<android.net.Uri, Int>, ArtworkData>(32 * 1024 * 1024) {
+        override fun sizeOf(key: Pair<android.net.Uri, Int>, value: ArtworkData) = value.bitmap.allocationByteCount
+    }
 
-    fun getCached(trackId: Long): ArtworkData? = cache.get(trackId)
+    fun getCached(track: LocalTrack, targetPx: Int): ArtworkData? = cache.get(track.contentUri to targetPx)
 
     suspend fun load(context: Context, track: LocalTrack, targetPx: Int = 512): ArtworkData? {
-        cache.get(track.id)?.let { return it }
+        getCached(track, targetPx)?.let { return it }
 
         return withContext(Dispatchers.IO) {
             val bmp = extractBitmap(context, track, targetPx) ?: return@withContext null
             val accent = extractAmbientColor(bmp)
-            val data = ArtworkData(bmp, accent)
-            cache.put(track.id, data)
+            // Smooth, low-frequency backdrop. Avoid a full-screen RenderEffect blur
+            // and its intermediate GPU surfaces during track changes.
+            val backdrop = if (targetPx >= 768) {
+                val small = Bitmap.createScaledBitmap(bmp, 48, 48, true)
+                Bitmap.createScaledBitmap(small, 8, 8, true).apply { prepareToDraw() }
+            } else null
+            bmp.prepareToDraw()
+            val data = ArtworkData(bmp, backdrop, accent)
+            cache.put(track.contentUri to targetPx, data)
             data
         }
     }

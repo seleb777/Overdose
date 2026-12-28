@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.overdose.player.audio.AlbumArtLoader
 import com.overdose.player.audio.AiStemEngine
 import com.overdose.player.audio.LocalTrack
 import com.overdose.player.audio.LyricsRepository
@@ -15,11 +16,17 @@ import com.overdose.player.audio.LyricsState
 import com.overdose.player.audio.MediaLibraryScanner
 import com.overdose.player.audio.OverdoseNative
 import com.overdose.player.audio.PlayerUiState
+import com.overdose.player.audio.PlaybackQueue
 import com.overdose.player.audio.StemPresetUi
 import com.overdose.player.audio.StemQualityUi
 import com.overdose.player.audio.defaultStems
+import com.overdose.player.audio.aiThreadLimit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,21 +42,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var focusRequest: AudioFocusRequest? = null
 
+    private val sourceLock = Mutex()
+    private var selection = 0L
+    private val queue = PlaybackQueue<LocalTrack>()
+    private var lyricsJob: Job? = null
     private var trackLoadJob: Job? = null
     private var waveformJob: Job? = null
+    private var prefetchJob: Job? = null
+    private val waveforms = android.util.LruCache<String, List<Float>>(128)
     private var stemSeparationJob: Job? = null
     private var modelDownloadJob: Job? = null
+    private var loadedStemKey: String? = null
     private var activeReadablePath: String? = null
 
-    private val _uiState = MutableStateFlow(PlayerUiState())
+    private val aiPreferences = application.getSharedPreferences("ai_separation", Context.MODE_PRIVATE)
+    private val playbackPreferences = application.getSharedPreferences("playback", Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(PlayerUiState(
+        preferVhq = playbackPreferences.getBoolean("sox_vhq", false),
+        shuffle = playbackPreferences.getBoolean("shuffle", false),
+        customOverlap = aiPreferences.getInt("overlap", 15).coerceIn(5, 40),
+        customThreads = aiPreferences.getInt("threads", 4).coerceIn(1, aiThreadLimit)
+    ))
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
-    // Isolated high-frequency flow so 120Hz UI only recomposes the progress bar/timer — ZERO full-screen jank!
+    // Keep playback ticks separate from library and player state.
     private val _positionMs = MutableStateFlow(0L)
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
     init {
-        val started = native.ensureOutputStarted(exclusive = false)
         _uiState.update {
             it.copy(
                 hasSoxBackend = native.hasSoxBackend(),
@@ -57,13 +77,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 outputSampleRate = native.outputSampleRate(),
                 outputDeviceName = native.outputDeviceName(),
                 isAiModelDownloaded = AiStemEngine.isModelDownloaded(application),
-                statusMessage = if (started) null else "Oboe готов к запуску"
+                statusMessage = null
             )
         }
         startProgressLoop()
     }
 
     private fun requestAudioFocus(): Boolean {
+        focusRequest?.let { return audioManager.requestAudioFocus(it) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -84,31 +105,43 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun startProgressLoop() {
         viewModelScope.launch {
             while (isActive) {
+                val snap = _uiState.value
+                if (snap.currentTrack == null || snap.isLoading) {
+                    delay(200L)
+                    continue
+                }
                 val sr = native.outputSampleRate().coerceAtLeast(1)
                 val cursor = native.cursorFrame()
                 val total = native.totalFrames()
                 val posMs = (cursor * 1000L) / sr
                 val durMs = (total * 1000L) / sr
                 val playing = native.isPlaying()
+                if (snap.isPlaying && !playing && native.hasEnded() && cursor > 0) {
+                    val next = queue.move(1, automatic = true)
+                    if (next != null) {
+                        loadSelection(next)
+                        continue
+                    }
+                }
 
                 if (_positionMs.value != posMs) {
                     _positionMs.value = posMs
                 }
 
-                val snap = _uiState.value
+                val stemsActive = native.isStemModeActive()
                 if (snap.isPlaying != playing ||
                     (durMs > 0L && snap.durationMs != durMs) ||
-                    snap.isStemModeActive != native.isStemModeActive()
+                    snap.isStemModeActive != stemsActive
                 ) {
                     _uiState.update { s ->
                         s.copy(
                             isPlaying = playing,
                             durationMs = if (durMs > 0L) durMs else s.durationMs,
-                            isStemModeActive = native.isStemModeActive()
+                            isStemModeActive = stemsActive
                         )
                     }
                 }
-                delay(100L)
+                delay(if (playing) 100L else 400L)
             }
         }
     }
@@ -136,108 +169,149 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playPickedUri(uri: Uri) {
-        val track = MediaLibraryScanner.buildTrackFromPickedUri(getApplication(), uri)
-        _uiState.update { s ->
-            val updatedList = if (s.tracks.any { it.contentUri == uri }) s.tracks else listOf(track) + s.tracks
-            s.copy(tracks = updatedList)
+        viewModelScope.launch {
+            val previous = selection
+            val track = withContext(Dispatchers.IO) {
+                MediaLibraryScanner.buildTrackFromPickedUri(getApplication(), uri)
+            }
+            if (previous != selection) return@launch
+            _uiState.update { s ->
+                s.copy(tracks = listOf(track) + s.tracks.filterNot { it.contentUri == uri })
+            }
+            playTrack(track)
         }
-        playTrack(track)
     }
 
-    fun playTrack(track: LocalTrack) {
+    fun playTrack(track: LocalTrack, tracks: List<LocalTrack> = filteredTracks()) {
+        val chosen = if (track in tracks) tracks else listOf(track)
+        loadSelection(queue.start(chosen, track, _uiState.value.shuffle))
+    }
+
+    private fun setShuffle(enabled: Boolean) {
+        playbackPreferences.edit().putBoolean("shuffle", enabled).apply()
+        _uiState.update { it.copy(shuffle = enabled) }
+    }
+
+    fun toggleShuffle() {
+        val enabled = !_uiState.value.shuffle
+        queue.changeMode(enabled)
+        setShuffle(enabled)
+    }
+
+    fun playCollection(tracks: List<LocalTrack>, mix: Boolean) {
+        if (tracks.isEmpty()) return
+        setShuffle(mix)
+        loadSelection(queue.start(tracks, null, mix))
+    }
+
+    private fun loadSelection(track: LocalTrack) {
+        val request = ++selection
         trackLoadJob?.cancel()
+        prefetchJob?.cancel()
         waveformJob?.cancel()
         stemSeparationJob?.cancel()
-
-        trackLoadJob = viewModelScope.launch(Dispatchers.IO) {
-            _positionMs.value = 0L
-            _uiState.update {
-                it.copy(
-                    currentTrack = track,
-                    isLoading = true,
-                    waveformPeaks = emptyList(),
-                    isSeparatingStems = false,
-                    separationProgress = 0f,
-                    separationStage = "",
-                    statusMessage = null,
-                    lyrics = LyricsState()
-                )
-            }
-
-            requestAudioFocus()
-            val exclusive = _uiState.value.exclusiveMode
-            val streamOk = native.ensureOutputStarted(exclusive = exclusive)
-            if (!streamOk) {
-                _uiState.update {
-                    it.copy(isLoading = false, statusMessage = "Не удалось открыть аудиопоток Oboe AAudio")
-                }
-                return@launch
-            }
-
-            val readablePath = MediaLibraryScanner.resolveNativeReadablePath(getApplication(), track)
-            if (readablePath == null) {
-                _uiState.update {
-                    it.copy(isLoading = false, statusMessage = "Не удалось прочитать файл ${track.title}")
-                }
-                return@launch
-            }
-            activeReadablePath = readablePath
-
-            // Instant streaming load (< 30 ms, ~3 MB RAM instead of decoding entire FLAC upfront!)
-            val loaded = native.loadTrack(readablePath)
-            if (!loaded) {
-                _uiState.update {
-                    it.copy(isLoading = false, statusMessage = "Ошибка открытия ${track.formatTag}")
-                }
-                return@launch
-            }
-
-            native.ensureOutputStarted(exclusive = exclusive)
-            native.setPlaybackSpeed(_uiState.value.playbackSpeed)
-            native.setPreservePitch(_uiState.value.preservePitch)
-            native.play()
-
-            val sr = native.outputSampleRate().coerceAtLeast(1)
-            val totalMs = (native.totalFrames() * 1000L) / sr
-            val localLyrics = LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track)
-
-            _uiState.update {
-                it.copy(
-                    currentTrack = track,
-                    isLoading = false,
-                    isPlaying = true,
-                    durationMs = if (totalMs > 0L) totalMs else track.durationMs,
-                    sourceSampleRate = native.sourceSampleRate(),
-                    outputSampleRate = native.outputSampleRate(),
-                    outputDeviceName = native.outputDeviceName(),
-                    isStemModeActive = false,
-                    activePreset = StemPresetUi.ORIGINAL,
-                    stems = defaultStems(),
-                    lyrics = if (localLyrics != null) {
-                        LyricsState(sourceLabel = localLyrics.first, lines = localLyrics.second)
-                    } else {
-                        LyricsState()
+        lyricsJob?.cancel()
+        native.pause()
+        loadedStemKey = null
+        activeReadablePath = null
+        _uiState.update {
+            it.copy(isLoading = true, isPlaying = false, isSeparatingStems = false, statusMessage = null)
+        }
+        trackLoadJob = viewModelScope.launch {
+            try {
+                sourceLock.withLock {
+                    val path = withContext(Dispatchers.IO) {
+                        MediaLibraryScanner.resolveNativeReadablePath(getApplication(), track)
+                    } ?: error("Не удалось прочитать файл")
+                    val settings = _uiState.value
+                    val vhq = settings.hasSoxBackend && settings.preferVhq
+                    withContext(Dispatchers.IO) {
+                        ensureActive()
+                        check(native.loadTrack(path, vhq)) { "Не удалось открыть формат " + track.formatTag }
+                        ensureActive()
+                        check(native.ensureOutputStarted(settings.exclusiveMode)) { "Недоступен аудиовыход" }
                     }
-                )
-            }
-
-            // Extract real 72-bar audio waveform peaks asynchronously without delaying playback!
-            waveformJob = viewModelScope.launch(Dispatchers.IO) {
-                val peaks = native.extractWaveform(readablePath, 72)
-                if (peaks.isNotEmpty() && _uiState.value.currentTrack?.id == track.id) {
-                    _uiState.update { it.copy(waveformPeaks = peaks.toList()) }
+                    ensureActive()
+                    if (selection != request) return@launch
+                    check(requestAudioFocus()) { "Android не предоставил аудиофокус" }
+                    native.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                    native.setPreservePitch(_uiState.value.preservePitch)
+                    native.applyStemPreset(StemPresetUi.ORIGINAL.id)
+                    val rate = native.outputSampleRate().coerceAtLeast(1)
+                    val duration = native.totalFrames() * 1000L / rate
+                    val device = native.outputDeviceName()
+                    activeReadablePath = path
+                    val chosen = queue.order
+                    _positionMs.value = 0L
+                    val waveKey = "$path:$duration"
+                    val cachedWave = waveforms.get(waveKey)
+                    native.play()
+                    _uiState.update {
+                        it.copy(
+                            currentTrack = track, isLoading = false, isPlaying = true,
+                            loadedWithVhq = vhq,
+                            durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
+                            sourceSampleRate = native.sourceSampleRate(), outputSampleRate = rate,
+                            outputDeviceName = device, exclusiveMode = device == "Oboe Excl",
+                            isStemModeActive = false, stemsReady = false, loadedStemLabel = "", stems = defaultStems(),
+                            activePreset = StemPresetUi.ORIGINAL, waveformPeaks = cachedWave.orEmpty(),
+                            separationProgress = 0f, separationStage = "", lyrics = LyricsState()
+                        )
+                    }
+                    lyricsJob = viewModelScope.launch {
+                        val local = withContext(Dispatchers.IO) {
+                            runCatching { LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track) }.getOrNull()
+                        }
+                        if (local != null && request == selection) {
+                            _uiState.update { it.copy(lyrics = LyricsState(sourceLabel = local.first, lines = local.second)) }
+                        }
+                    }
+                    prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+                        delay(450L)
+                        val idx = chosen.indexOfFirst { it.contentUri == track.contentUri }
+                        if (idx >= 0 && chosen.size > 1) {
+                            for (offset in listOf(1, -1)) {
+                                ensureActive()
+                                val next = chosen[(idx + offset + chosen.size) % chosen.size]
+                                AlbumArtLoader.load(getApplication(), next, 768)
+                            }
+                        }
+                    }
+                    if (cachedWave == null) waveformJob = viewModelScope.launch {
+                        val peaks = withContext(Dispatchers.IO) { native.extractWaveform(path, 72) }
+                        if (request == selection && peaks.isNotEmpty()) {
+                            val bars = peaks.toList()
+                            waveforms.put(waveKey, bars)
+                            _uiState.update { it.copy(waveformPeaks = bars) }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                ensureActive()
+                if (request != selection) return@launch
+                native.stop()
+                native.stopOutput()
+                focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                _positionMs.value = 0L
+                _uiState.update {
+                    it.copy(currentTrack = null, isLoading = false, isPlaying = false, durationMs = 0,
+                        isStemModeActive = false, stemsReady = false, loadedStemLabel = "", waveformPeaks = emptyList(),
+                        lyrics = LyricsState(), statusMessage = track.title + " · " + e.message)
                 }
             }
         }
     }
 
     fun togglePlayPause() {
+        if (_uiState.value.isLoading || _uiState.value.currentTrack == null) return
         if (native.isPlaying()) {
             native.pause()
             _uiState.update { it.copy(isPlaying = false) }
         } else {
-            requestAudioFocus()
-            native.ensureOutputStarted(exclusive = _uiState.value.exclusiveMode)
+            if (!requestAudioFocus() || !native.ensureOutputStarted(_uiState.value.exclusiveMode)) {
+                _uiState.update { it.copy(statusMessage = "Недоступен аудиовыход или аудиофокус") }
+                return
+            }
             native.play()
             _uiState.update {
                 it.copy(
@@ -250,7 +324,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun seekToFraction(fraction: Float) {
         val total = native.totalFrames()
-        if (total <= 0L) return
+        if (total <= 0L) {
+            val duration = _uiState.value.durationMs
+            if (duration > 0) seekToMs((duration * fraction.coerceIn(0f, 1f)).toLong())
+            return
+        }
         val targetFrame = (total * fraction.coerceIn(0f, 1f)).toLong()
         native.seekFrame(targetFrame)
         val sr = native.outputSampleRate().coerceAtLeast(1)
@@ -276,30 +354,51 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(preservePitch = next) }
     }
 
-    fun playNext() {
-        val list = filteredTracks()
-        val current = _uiState.value.currentTrack ?: return
-        val idx = list.indexOfFirst { it.id == current.id }
-        if (idx >= 0 && list.isNotEmpty()) {
-            playTrack(list[(idx + 1) % list.size])
-        }
+    private fun skip(delta: Int) {
+        queue.move(delta)?.let(::loadSelection)
     }
 
-    fun playPrevious() {
-        val list = filteredTracks()
-        val current = _uiState.value.currentTrack ?: return
-        val idx = list.indexOfFirst { it.id == current.id }
-        if (idx >= 0 && list.isNotEmpty()) {
-            playTrack(list[(idx - 1 + list.size) % list.size])
+    fun playNext() = skip(1)
+    fun playPrevious() = skip(-1)
+
+    fun spectrum(bins: FloatArray) = native.spectrum(bins)
+
+    suspend fun outputMetrics(): Pair<IntArray, String>? = withContext(Dispatchers.IO) {
+        val values = native.outputMetrics() ?: return@withContext null
+        if (values[0] <= 0) return@withContext null
+        val route = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.id == values[4] }
+        val name = when (route?.type) {
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+            android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Динамик"
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Проводные наушники"
+            android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> "USB Audio"
+            else -> route?.productName?.toString() ?: "Системный маршрут"
         }
+        values to name
+    }
+
+    fun setResamplerVhq(vhq: Boolean) {
+        playbackPreferences.edit().putBoolean("sox_vhq", vhq).apply()
+        _uiState.update { it.copy(preferVhq = vhq) }
     }
 
     fun toggleExclusiveMode() {
         val nextExclusive = !_uiState.value.exclusiveMode
-        native.startOutput(exclusive = nextExclusive)
+        if (_uiState.value.isLoading) return
+        val opened = native.startOutput(exclusive = nextExclusive)
+        if (!opened) native.pause()
+        val actual = opened && native.outputDeviceName() == "Oboe Excl"
         _uiState.update {
             it.copy(
-                exclusiveMode = nextExclusive,
+                exclusiveMode = actual,
+                statusMessage = when {
+                    !opened -> "Не удалось открыть аудиовыход"
+                    nextExclusive && !actual -> "Эксклюзивный режим недоступен. Используется Shared."
+                    else -> null
+                },
                 outputSampleRate = native.outputSampleRate(),
                 outputDeviceName = native.outputDeviceName()
             )
@@ -307,11 +406,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectStemQuality(quality: StemQualityUi) {
-        _uiState.update { it.copy(selectedStemQuality = quality) }
+        if (stemSeparationJob?.isActive != true) _uiState.update { it.copy(selectedStemQuality = quality) }
+    }
+
+    fun setCustomAi(overlap: Int, threads: Int) {
+        if (stemSeparationJob?.isActive == true) return
+        val percent = overlap.coerceIn(5, 40)
+        val workers = threads.coerceIn(1, aiThreadLimit)
+        _uiState.update { it.copy(customOverlap = percent, customThreads = workers) }
+        aiPreferences.edit().putInt("overlap", percent).putInt("threads", workers).apply()
     }
 
     fun downloadAiModel() {
-        if (_uiState.value.isDownloadingModel) return
+        if (_uiState.value.isDownloadingModel || modelDownloadJob?.isActive == true) return
         modelDownloadJob?.cancel()
         modelDownloadJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
@@ -352,6 +459,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteAiModel() {
+        if (stemSeparationJob?.isActive == true || modelDownloadJob?.isActive == true) return
         AiStemEngine.deleteModel(getApplication())
         _uiState.update {
             it.copy(
@@ -362,19 +470,55 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private val stemCacheDir get() = File(getApplication<Application>().cacheDir, "stems_cache")
+
+    fun setStemCache(enabled: Boolean) {
+        _uiState.update { it.copy(useStemCache = enabled) }
+    }
+
+    private fun measureCache() {
+        val bytes = stemCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        _uiState.update { it.copy(stemCacheBytes = bytes) }
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) { sourceLock.withLock { measureCache() } }
+    }
+
+    fun clearStemCache() {
+        if (_uiState.value.cacheBusy || stemSeparationJob?.isActive == true) return
+        _uiState.update { it.copy(cacheBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sourceLock.withLock {
+                    val dir = stemCacheDir
+                    val cleared = !dir.exists() || dir.deleteRecursively()
+                    measureCache()
+                    _uiState.update {
+                        it.copy(separationStage = if (cleared) "Кэш очищен" else "Часть файлов не удалось удалить")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(cacheBusy = false) }
+            }
+        }
+    }
+
     fun separateCurrentTrack() {
         val track = _uiState.value.currentTrack
         if (track == null || track.id == -99L) {
             _uiState.update { it.copy(statusMessage = "Сначала выбери реальный трек") }
             return
         }
-        val path = activeReadablePath ?: MediaLibraryScanner.resolveNativeReadablePath(getApplication(), track)
+        if (_uiState.value.isLoading || _uiState.value.cacheBusy || stemSeparationJob?.isActive == true) return
+        val path = activeReadablePath
         if (path == null) {
             _uiState.update { it.copy(statusMessage = "Не удалось прочитать файл для разбивки") }
             return
         }
 
-        val quality = _uiState.value.selectedStemQuality
+        val settings = _uiState.value
+        val quality = settings.selectedStemQuality
         if (quality != StemQualityUi.ECO && !AiStemEngine.isModelDownloaded(getApplication())) {
             _uiState.update {
                 it.copy(
@@ -387,82 +531,107 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         stemSeparationJob?.cancel()
         stemSeparationJob = viewModelScope.launch(Dispatchers.Default) {
-            val cacheDir = File(getApplication<Application>().cacheDir, "stems_cache").apply { mkdirs() }
-            val trackKey = "t_${track.id}_${track.title.hashCode().toUInt().toString(16)}"
+            sourceLock.withLock {
+                ensureActive()
+                val cacheDir = if (settings.useStemCache) stemCacheDir.apply { mkdirs() }.absolutePath else ""
+                val file = File(path)
+                val trackKey = "v2_${file.length()}_${file.lastModified()}_t_${track.id}_${track.title.hashCode().toUInt().toString(16)}"
 
-            if (quality == StemQualityUi.ECO) {
+                if (quality == StemQualityUi.ECO) {
+                    _uiState.update {
+                        it.copy(
+                            isSeparatingStems = true,
+                            separationProgress = 0.08f,
+                            separationStage = "Быстрый DSP..."
+                        )
+                    }
+                    val ok = native.separateLoadedTrack(0, cacheDir, trackKey)
+                    measureCache()
+                    ensureActive()
+                    if (ok) {
+                        loadedStemKey = null
+                        _uiState.update {
+                            it.copy(
+                                isSeparatingStems = false,
+                                separationProgress = 1f,
+                                separationStage = "Готово (Быстрый DSP)", loadedStemLabel = quality.title,
+                                stemsReady = true, isStemModeActive = true
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isSeparatingStems = false,
+                                separationProgress = 0f,
+                                separationStage = "Ошибка DSP-разбивки"
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                val (overlap, threads) = when (quality) {
+                    StemQualityUi.AI_CUSTOM -> settings.customOverlap to settings.customThreads
+                    StemQualityUi.AI_STUDIO -> 25 to 6
+                    StemQualityUi.AI_BALANCED -> 10 to 4
+                    StemQualityUi.ECO -> return@launch
+                }
+                val label = "${quality.title} · $overlap%"
                 _uiState.update {
                     it.copy(
                         isSeparatingStems = true,
-                        separationProgress = 0.08f,
-                        separationStage = "Быстрый DSP..."
+                        separationProgress = 0.02f,
+                        separationStage = "Запуск HTDemucs AI..."
                     )
                 }
-                val ok = native.separateLoadedTrack(0, cacheDir.absolutePath, trackKey)
-                if (ok) {
-                    native.applyStemPreset(_uiState.value.activePreset.id)
+
+                val aiKey = "${trackKey}_aligned_$overlap"
+                if (settings.useStemCache && loadedStemKey == aiKey && settings.stemsReady) {
+                    ensureActive()
+                    native.setStemModeActive(true)
+                    _uiState.update { it.copy(
+                        isSeparatingStems = false, isStemModeActive = true, loadedStemLabel = label,
+                        separationProgress = 1f, separationStage = "Из памяти · $label"
+                    ) }
+                    return@launch
+                }
+                var fromCache = false
+                val res = AiStemEngine.separateWithHtDemucs(
+                    context = getApplication(),
+                    native = native,
+                    trackPath = path,
+                    cacheDir = cacheDir,
+                    // Equivalent presets share audio. Thread count only affects scheduling.
+                    trackKey = aiKey,
+                    overlapPercent = overlap,
+                    threads = threads
+                ) { frac, stage ->
+                    fromCache = stage == "Загружено из AI-кэша"
+                    _uiState.update {
+                        it.copy(separationProgress = frac, separationStage = stage)
+                    }
+                }
+
+                ensureActive()
+                measureCache()
+                res.onSuccess {
+                    loadedStemKey = aiKey
                     _uiState.update {
                         it.copy(
                             isSeparatingStems = false,
                             separationProgress = 1f,
-                            separationStage = "Готово (Быстрый DSP)",
-                            isStemModeActive = true
+                            separationStage = if (fromCache) "Из кэша · $label" else "Готово · $label", loadedStemLabel = label,
+                            stemsReady = true, isStemModeActive = true
                         )
                     }
-                } else {
+                }.onFailure { err ->
                     _uiState.update {
                         it.copy(
                             isSeparatingStems = false,
                             separationProgress = 0f,
-                            separationStage = "Ошибка DSP-разбивки"
+                            separationStage = "Ошибка AI: ${err.message ?: "неизвестно"}"
                         )
                     }
-                }
-                return@launch
-            }
-
-            // Real Meta HTDemucs v4 ONNX neural separation!
-            val overlap = if (quality == StemQualityUi.AI_STUDIO) 0.25f else 0.10f
-            val threads = if (quality == StemQualityUi.AI_STUDIO) 6 else 4
-            _uiState.update {
-                it.copy(
-                    isSeparatingStems = true,
-                    separationProgress = 0.02f,
-                    separationStage = "Запуск HTDemucs AI..."
-                )
-            }
-
-            val res = AiStemEngine.separateWithHtDemucs(
-                context = getApplication(),
-                native = native,
-                trackPath = path,
-                cacheDir = cacheDir.absolutePath,
-                trackKey = "${trackKey}_${quality.name.lowercase(Locale.US)}",
-                overlapRatio = overlap,
-                threads = threads
-            ) { frac, stage ->
-                _uiState.update {
-                    it.copy(separationProgress = frac, separationStage = stage)
-                }
-            }
-
-            res.onSuccess {
-                native.applyStemPreset(_uiState.value.activePreset.id)
-                _uiState.update {
-                    it.copy(
-                        isSeparatingStems = false,
-                        separationProgress = 1f,
-                        separationStage = "Готово (${quality.title})",
-                        isStemModeActive = true
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isSeparatingStems = false,
-                        separationProgress = 0f,
-                        separationStage = "Ошибка AI: ${err.message ?: "неизвестно"}"
-                    )
                 }
             }
         }
@@ -471,39 +640,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleStemMode(enabled: Boolean) {
         native.setStemModeActive(enabled)
         _uiState.update { it.copy(isStemModeActive = native.isStemModeActive()) }
-    }
-
-    fun startDemoStemMixer() {
-        viewModelScope.launch(Dispatchers.IO) {
-            requestAudioFocus()
-            native.ensureOutputStarted(exclusive = _uiState.value.exclusiveMode)
-            val ok = native.loadDemoStems()
-            if (ok) {
-                native.applyStemPreset(StemPresetUi.ORIGINAL.id)
-                native.play()
-                val demoTrack = LocalTrack(
-                    id = -99L,
-                    title = "4-Stem Live Test",
-                    artist = "Overdose C++ StemMixer",
-                    album = "Vocals · Drums · Bass · Other",
-                    formatTag = "STEMS",
-                    durationMs = 8000L,
-                    contentUri = Uri.EMPTY
-                )
-                _uiState.update {
-                    it.copy(
-                        currentTrack = demoTrack,
-                        isPlaying = true,
-                        isStemModeActive = true,
-                        sourceSampleRate = native.outputSampleRate(),
-                        outputSampleRate = native.outputSampleRate(),
-                        outputDeviceName = native.outputDeviceName(),
-                        activePreset = StemPresetUi.ORIGINAL,
-                        stems = defaultStems()
-                    )
-                }
-            }
-        }
     }
 
     fun applyStemPreset(preset: StemPresetUi) {
@@ -544,12 +680,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun fetchLyricsForCurrentTrack() {
+    fun fetchLyricsForCurrentTrack(forceRefresh: Boolean = false) {
         val track = _uiState.value.currentTrack ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        if (_uiState.value.isLoading) return
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
             _uiState.update { it.copy(lyrics = it.lyrics.copy(isLoading = true, error = null)) }
 
-            val local = LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track)
+            val local = if (forceRefresh) null else withContext(Dispatchers.IO) {
+                runCatching { LyricsRepository.loadLocalOrCachedLyrics(getApplication(), track) }.getOrNull()
+            }
+            ensureActive()
             if (local != null) {
                 _uiState.update {
                     it.copy(lyrics = LyricsState(isLoading = false, sourceLabel = local.first, lines = local.second))
@@ -557,7 +698,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            val fetched = LyricsRepository.fetchFromLrclib(getApplication(), track)
+            val fetched = withContext(Dispatchers.IO) { LyricsRepository.fetchFromLrclib(getApplication(), track) }
+            ensureActive()
             fetched.onSuccess { (label, lines) ->
                 _uiState.update {
                     it.copy(lyrics = LyricsState(isLoading = false, sourceLabel = label, lines = lines))
@@ -578,7 +720,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val q = state.searchQuery.trim()
             val matchesQuery = q.isEmpty() ||
                 track.title.contains(q, ignoreCase = true) ||
-                track.artist.contains(q, ignoreCase = true)
+                track.artist.contains(q, ignoreCase = true) ||
+                track.album.contains(q, ignoreCase = true)
             matchesFormat && matchesQuery
         }
     }
@@ -586,6 +729,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        native.pause()
         native.release()
     }
 }

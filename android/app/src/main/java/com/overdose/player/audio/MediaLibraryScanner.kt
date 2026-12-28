@@ -20,6 +20,8 @@ object MediaLibraryScanner {
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.ARTIST,
             MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.TRACK,
+            MediaStore.Audio.Media.YEAR,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.DATA
@@ -33,9 +35,11 @@ object MediaLibraryScanner {
                 val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+                val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
                 val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+                val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
 
                 while (cursor.moveToNext()) {
                     val displayName = cursor.getString(nameCol) ?: continue
@@ -52,7 +56,7 @@ object MediaLibraryScanner {
                         ?.takeIf { it.isNotBlank() && it != "<unknown>" }
                         ?: ""
                     val duration = cursor.getLong(durCol).coerceAtLeast(0L)
-                    val directPath = cursor.getString(dataCol)
+                    val directPath = if (dataCol >= 0) cursor.getString(dataCol) else null
                     val uri = ContentUris.withAppendedId(collection, id)
 
                     result.add(
@@ -64,7 +68,9 @@ object MediaLibraryScanner {
                             formatTag = ext.uppercase(Locale.US),
                             durationMs = duration,
                             contentUri = uri,
-                            directPath = directPath
+                            directPath = directPath,
+                            trackNumber = cursor.getInt(trackCol),
+                            year = cursor.getInt(yearCol)
                         )
                     )
                 }
@@ -112,23 +118,23 @@ object MediaLibraryScanner {
             }
         }
 
-        val ext = track.formatTag.lowercase(Locale.US).ifBlank { "wav" }
-        val cacheDir = File(context.cacheDir, "playback_stage").apply { mkdirs() }
-        // Keep only recent staged files without colliding with currently decoding track
-        cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
+        val ext = track.formatTag.lowercase(Locale.US).takeIf { it in supportedExtensions } ?: "audio"
+        val dir = File(context.cacheDir, "playback_stage").apply { mkdirs() }
         val safeId = track.id.toString().replace('-', 'n')
-        val outFile = File(cacheDir, "track_${safeId}.$ext")
-        if (outFile.exists() && outFile.length() > 0L) {
-            return outFile.absolutePath
-        }
-
+        val dest = File(dir, "track_$safeId.$ext")
         return runCatching {
-            context.contentResolver.openInputStream(track.contentUri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    input.copyTo(output, bufferSize = 65536)
-                }
-            } ?: return null
-            outFile.absolutePath
+            val tmp = File.createTempFile("staging", ".part", dir)
+            try {
+                context.contentResolver.openInputStream(track.contentUri)?.use { input ->
+                    FileOutputStream(tmp).use { output -> input.copyTo(output, bufferSize = 65536) }
+                } ?: return null
+                check(tmp.length() > 0 && tmp.renameTo(dest))
+                dir.listFiles()?.filter { it != dest && it.name.startsWith("track_") }
+                    ?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
+                dest.absolutePath
+            } finally {
+                tmp.delete()
+            }
         }.getOrNull()
     }
 }

@@ -51,6 +51,9 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
         return Result::failure("Failed to open WAV file: " + path.string());
     }
 
+    std::error_code sizeError;
+    const auto fileBytes = std::filesystem::file_size(path, sizeError);
+    if (sizeError) return Result::failure("Cannot determine WAV size");
     std::uint8_t riffHeader[12]{};
     if (!file.read(reinterpret_cast<char*>(riffHeader), sizeof(riffHeader))) {
         return Result::failure("WAV file is truncated (missing RIFF header)");
@@ -74,9 +77,12 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
             break;
         }
         const std::uint32_t chunkSize = readU32LE(chunkHeader + 4);
+        const auto offset = static_cast<std::streamoff>(file.tellg());
+        if (offset < 0 || static_cast<std::uintmax_t>(offset) + chunkSize > fileBytes)
+            return Result::failure("WAV chunk exceeds file size");
 
         if (std::memcmp(chunkHeader, "fmt ", 4) == 0) {
-            if (chunkSize < 16) {
+            if (chunkSize < 16 || chunkSize > 65536) {
                 return Result::failure("Invalid WAV fmt chunk size");
             }
             std::vector<std::uint8_t> fmt(chunkSize);
@@ -119,7 +125,7 @@ Result AudioDecoder::decodeWavFile(const std::filesystem::path& path, AudioBuffe
     }
 
     const std::size_t bytesPerSample = bitsPerSample / 8u;
-    if (bytesPerSample == 0 || (rawData.size() % bytesPerSample) != 0) {
+    if (bytesPerSample == 0 || rawData.empty() || (rawData.size() % (bytesPerSample * channels)) != 0) {
         return Result::failure("Invalid WAV sample bit depth or alignment");
     }
 
@@ -212,7 +218,7 @@ Result AudioDecoder::writeWavFile(const std::filesystem::path& path, const Audio
 Result AudioDecoder::decodeFile(const std::filesystem::path& path, AudioBuffer& outBuffer) {
     // Keep sampleRate = 0 and channels = 0 so miniaudio preserves native source format
     // and leaves high-precision resampling strictly to Overdose's libsoxr pipeline.
-    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 2, 0);
     ma_decoder decoder{};
 
 #ifdef _WIN32

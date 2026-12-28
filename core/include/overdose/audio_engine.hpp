@@ -16,6 +16,8 @@
 
 namespace overdose {
 
+enum class StreamQuality { HQ, VHQ };
+
 class AudioEngine {
 public:
     explicit AudioEngine(std::uint32_t outputSampleRate = 48000);
@@ -27,8 +29,8 @@ public:
     void setOutputSampleRate(std::uint32_t sampleRate) noexcept;
 
     /// Instant streaming load using background ma_decoder + streaming libsoxr + lock-free SPSC ring buffer.
-    /// Starts playback in < 30 ms using ~3 MB RAM instead of decoding the entire track upfront.
-    Result loadTrack(const std::filesystem::path& filePath);
+    /// Prefills a bounded stereo buffer without decoding the entire track.
+    Result loadTrack(const std::filesystem::path& filePath, StreamQuality quality = StreamQuality::HQ);
     Result loadBuffer(AudioBuffer buffer);
     Result loadStemPack(StemPack pack);
 
@@ -45,14 +47,15 @@ public:
     Result prepareAiMix44100(const std::filesystem::path& path, std::size_t& outTotalFrames);
     /// Writes planar [2, chunkFrames] (L then R, zero-padded at tail) for ONNX "mix" tensor.
     bool readAiChunkPlanar(std::size_t startFrame, std::size_t chunkFrames, float* outPlanar) const noexcept;
-    /// Accumulates ONNX output [4, 2, chunkFrames] (0=Drums,1=Bass,2=Other,3=Vocals) with linear overlap-add fade.
+    /// Accumulates ONNX output [4, 2, chunkFrames] (0=Drums,1=Bass,2=Other,3=Vocals) with a smooth complementary crossfade.
+    /// Submit windows in order, starting at zero, with the actual overlap against the previous window.
     bool accumulateAiChunkPlanar(
         std::size_t startFrame,
         std::size_t chunkFrames,
         std::size_t overlapFrames,
         const float* stemsPlanar
     ) noexcept;
-    /// Normalizes accumulators, caches 4 WAVs, resamples to outputSampleRate_, enables live stem mode, and frees AI buffers.
+    /// Caches 4 WAVs, resamples to outputSampleRate_, enables live stem mode, and frees AI buffers.
     Result finalizeAiStems(const std::filesystem::path& cacheDir, const std::string& trackKey);
     /// Loads cached HTDemucs stems from cacheDir/<trackKey>_htdemucs/ instantaneously.
     Result loadCachedAiStems(const std::filesystem::path& cacheDir, const std::string& trackKey);
@@ -70,6 +73,10 @@ public:
     [[nodiscard]] bool preservePitch() const noexcept { return preservePitch_.load(std::memory_order_acquire); }
 
     [[nodiscard]] PlaybackState state() const noexcept { return state_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool hasEnded() const noexcept {
+        std::lock_guard<std::mutex> guard(dataMutex_);
+        return ended_;
+    }
     [[nodiscard]] bool isStemModeActive() const noexcept { return stemModeActive_.load(std::memory_order_acquire); }
     void setStemModeActive(bool enabled) noexcept;
     [[nodiscard]] bool isStreamingMode() const noexcept { return streamingActive_.load(std::memory_order_acquire); }
@@ -90,8 +97,10 @@ public:
     std::size_t render(float* outInterleaved, std::size_t requestedFrames) noexcept;
 
 private:
+    void queueSeekLocked(std::size_t target) noexcept;
     void stopStreamThread() noexcept;
-    void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels);
+    void streamThreadMain(std::filesystem::path path, std::uint32_t targetRate, std::uint16_t channels,
+                          StreamQuality quality);
     void ringClear() noexcept;
     std::size_t ringAvailableReadFrames() const noexcept;
     std::size_t ringAvailableWriteFrames() const noexcept;
@@ -99,14 +108,14 @@ private:
     std::size_t ringReadFrames(float* dst, std::size_t frames) noexcept;
     void fillStreamWorkWindow(std::size_t neededFrames) noexcept;
 
-    void sampleFrameLocked(bool useStems, double framePos, std::size_t maxFrames, float* outFrame) const noexcept;
+    void sampleFrameLocked(const float* gains, double framePos, std::size_t maxFrames, float* outFrame) const noexcept;
     void sampleWorkWindow(double localPos, float* outFrame) const noexcept;
 
     static constexpr std::size_t kRingCapacityFrames = 131072; // ~2.73s @ 48 kHz (1 MB stereo float32)
-    static constexpr std::size_t kWorkWindowFrames = 16384;    // Working window for variable-speed OLA in streaming mode
+    static constexpr std::size_t kWorkWindowFrames = 32768;    // Working window for variable-speed OLA in streaming mode
 
     std::atomic<std::uint32_t> outputSampleRate_;
-    std::uint16_t outputChannels_ = 2;
+    static constexpr std::uint16_t outputChannels_ = 2;
     std::atomic<std::uint32_t> sourceSampleRate_{0};
 
     mutable std::mutex dataMutex_;
@@ -139,7 +148,7 @@ private:
     std::size_t aiTotalFrames_ = 0;
     std::vector<float> aiMix44100_; // Interleaved stereo @ 44.1 kHz
     std::array<std::vector<float>, kStemCount> aiAccum_;
-    std::vector<float> aiWeights_;
+    std::size_t aiCoveredFrames_ = 0;
 
     Resampler resampler_;
     StemMixer stemMixer_;
@@ -155,6 +164,7 @@ private:
     double grainPhase_ = 0.0;
     double grainAStart_ = 0.0;
     double grainBStart_ = 0.0;
+    bool ended_ = false;  // protected by dataMutex_
     bool grainsInitialized_ = false;
 
     // De-click envelope & pending smooth seek

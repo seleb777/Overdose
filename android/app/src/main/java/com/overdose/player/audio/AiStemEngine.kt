@@ -5,13 +5,19 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import kotlin.math.max
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
 
 /**
  * On-device neural stem separation powered by Meta HTDemucs v4 ONNX (FP16 weights, ~166 MB)
@@ -22,7 +28,8 @@ import kotlin.math.max
 object AiStemEngine {
     const val MODEL_FILENAME = "htdemucs_fp16weights.onnx"
     const val MODEL_URL = "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx"
-    const val N_SAMPLES = 343_980
+    // SHA-256 from the published StemSplitio FP16 weights file.
+    private const val MODEL_SHA256 = CompactModel.SOURCE_HASH
     private const val MIN_VALID_BYTES = 100L * 1024L * 1024L // 100 MB sanity threshold
 
     fun modelFile(context: Context): File =
@@ -46,35 +53,16 @@ object AiStemEngine {
     ): Result<File> = runCatching {
         val dest = modelFile(context)
         dest.parentFile?.mkdirs()
-        val tmp = File(dest.parentFile, "$MODEL_FILENAME.tmp")
-
-        var urlStr = MODEL_URL
-        var conn: HttpURLConnection? = null
-        // Follow Hugging Face CDN redirects manually across protocols safely
-        repeat(6) {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "OverdosePlayer/0.4.0 (Android)")
-            }
-            val code = conn!!.responseCode
-            if (code in 301..308) {
-                val loc = conn!!.getHeaderField("Location") ?: error("Redirect without Location")
-                conn!!.disconnect()
-                urlStr = loc
-            } else {
-                if (code !in 200..299) {
-                    val c = code
-                    conn!!.disconnect()
-                    error("HTTP $c при скачивании HTDemucs")
-                }
-                return@repeat
-            }
-        }
-
-        val activeConn = conn ?: error("Не удалось подключиться к Hugging Face")
+        val tmp = File.createTempFile("htdemucs", ".tmp", dest.parentFile)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val activeConn = URL(MODEL_URL).openConnection() as HttpURLConnection
         try {
+            activeConn.instanceFollowRedirects = true
+            activeConn.connectTimeout = 15_000
+            activeConn.readTimeout = 30_000
+            activeConn.setRequestProperty("User-Agent", "OverdosePlayer/0.6 (Android)")
+            val code = activeConn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) error("HTTP $code при скачивании HTDemucs")
             val totalBytes = activeConn.contentLengthLong.takeIf { it > 0L } ?: (166L * 1024L * 1024L)
             val totalMb = totalBytes / (1024f * 1024f)
             var downloaded = 0L
@@ -87,7 +75,9 @@ object AiStemEngine {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buf)
                         if (read <= 0) break
-                        output.write(buf, 0, read)
+                        check(downloaded + read <= 200L * 1024 * 1024) { "Неожиданный размер модели" }
+                    digest.update(buf, 0, read)
+                    output.write(buf, 0, read)
                         downloaded += read
                         val now = System.currentTimeMillis()
                         if (now - lastEmitMs >= 120L) {
@@ -102,20 +92,48 @@ object AiStemEngine {
                 }
             }
 
-            if (tmp.length() < MIN_VALID_BYTES) {
-                tmp.delete()
-                error("Файл модели скачался не полностью")
+            currentCoroutineContext().ensureActive()
+            check(digest.digest().joinToString("") { "%02x".format(it) } == MODEL_SHA256) {
+                "Контрольная сумма HTDemucs не совпала"
             }
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             onProgress(dest.length() / (1024f * 1024f), dest.length() / (1024f * 1024f), 1f)
             dest
         } finally {
             activeConn.disconnect()
+            tmp.delete()
         }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    private fun planarBuffer(channels: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(channels * N_SAMPLES * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    // ORT runs synchronously on the separation dispatcher. A track change
+    // terminates the current run between operators instead of waiting for a full
+    // 7.8-second window. Serialize termination with destruction of RunOptions.
+    private suspend fun runWindow(
+        session: OrtSession,
+        inputs: Map<String, OnnxTensor>,
+        outputs: Map<String, OnnxTensor>
+    ): Unit = suspendCancellableCoroutine { continuation ->
+        val options = OrtSession.RunOptions()
+        val lock = Any()
+        var active = true
+        continuation.invokeOnCancellation {
+            synchronized(lock) {
+                if (active) runCatching { options.setTerminate(true) }
+            }
+        }
+        val result = runCatching {
+            if (continuation.isActive) session.run(inputs, emptySet(), outputs, options).close()
+            Unit
+        }
+        synchronized(lock) {
+            active = false
+            options.close()
+        }
+        continuation.resumeWith(result)
     }
 
     suspend fun separateWithHtDemucs(
@@ -124,12 +142,12 @@ object AiStemEngine {
         trackPath: String,
         cacheDir: String,
         trackKey: String,
-        overlapRatio: Float,
+        overlapPercent: Int,
         threads: Int,
         onProgress: (Float, String) -> Unit
     ): Result<Unit> = runCatching {
         // 1. Instant hit if already separated by HTDemucs previously
-        if (native.loadCachedAiStems(cacheDir, trackKey)) {
+        if (cacheDir.isNotEmpty() && native.loadCachedAiStems(cacheDir, trackKey)) {
             onProgress(1f, "Загружено из AI-кэша")
             return@runCatching
         }
@@ -145,58 +163,67 @@ object AiStemEngine {
             error("Не удалось декодировать трек для AI-разбивки")
         }
 
-        val env = OrtEnvironment.getEnvironment()
-        var session: OrtSession? = null
         try {
-            onProgress(0.06f, "Загрузка нейросети HTDemucs...")
-            val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(threads.coerceIn(1, 8))
+            val job = currentCoroutineContext()
+            val env = OrtEnvironment.getEnvironment()
+            onProgress(0.06f, "Подготовка HTDemucs…")
+            // Single separation at a time under sourceLock. A killed process leaves
+            // at most one scratch file, overwritten on the next attempt.
+            val scratch = File(context.cacheDir, "htdemucs-compact.tmp")
+            val session = try {
+                CompactModel.write(model, scratch) { job.ensureActive() }
+                job.ensureActive()
+                OrtSession.SessionOptions().use { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setIntraOpNumThreads(threads.coerceIn(1, aiThreadLimit))
+                    opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+                    // Reuse the CPU arena without retaining a second full chunk plan.
+                    opts.setMemoryPatternOptimization(false)
+                    env.createSession(scratch.absolutePath, opts)
+                }
+            } finally {
+                scratch.delete()
             }
-            session = env.createSession(model.absolutePath, opts)
 
-            val inputName = session.inputNames.firstOrNull() ?: "mix"
-            val outputName = session.outputNames.firstOrNull() ?: "stems"
+            session.use {
+                val inputName = session.inputNames.single { it == "mix" }
+                val outputName = session.outputNames.single { it == "stems" }
+                val plan = AiWindowPlan(totalFrames, overlapPercent)
+                val totalChunks = plan.count
 
-            val overlap = (N_SAMPLES * overlapRatio.coerceIn(0.05f, 0.4f)).toInt()
-            val stride = max(1, N_SAMPLES - overlap)
-            val totalChunks = max(1, ((totalFrames + stride - 1L) / stride).toInt())
-
-            val inputShape = longArrayOf(1L, 2L, N_SAMPLES.toLong())
-            val inputPlanar = FloatArray(2 * N_SAMPLES)
-            val outputPlanar = FloatArray(4 * 2 * N_SAMPLES)
-
-            for (chunkIdx in 0 until totalChunks) {
-                currentCoroutineContext().ensureActive()
-                val startFrame = chunkIdx.toLong() * stride.toLong()
-                if (startFrame >= totalFrames) break
-
-                val frac = 0.08f + 0.84f * (chunkIdx.toFloat() / totalChunks.toFloat())
-                onProgress(frac, "HTDemucs AI · чанк ${chunkIdx + 1} / $totalChunks")
-
-                val readOk = native.readAiChunkPlanar(startFrame, N_SAMPLES, inputPlanar)
-                if (!readOk) continue
-
-                val fb = FloatBuffer.wrap(inputPlanar)
-                OnnxTensor.createTensor(env, fb, inputShape).use { inputTensor ->
-                    session.run(mapOf(inputName to inputTensor)).use { results ->
-                        val outTensor = results.get(outputName).orElse(results.get(0)) as OnnxTensor
-                        outTensor.floatBuffer.get(outputPlanar)
+                // JNI and ORT share two native-order buffers for the whole track.
+                val input = planarBuffer(2)
+                val output = planarBuffer(8)
+                val n = N_SAMPLES.toLong()
+                OnnxTensor.createTensor(env, input, longArrayOf(1, 2, n)).use { mix ->
+                    OnnxTensor.createTensor(env, output, longArrayOf(1, 4, 2, n)).use { stems ->
+                        val inputs = mapOf(inputName to mix)
+                        val outputs = mapOf(outputName to stems)
+                        for (index in 0 until totalChunks) {
+                            currentCoroutineContext().ensureActive()
+                            val start = plan.start(index)
+                            onProgress(0.08f + 0.84f * index / totalChunks, "HTDemucs AI · фрагмент ${index + 1} / $totalChunks")
+                            check(native.readAiChunkPlanar(start, N_SAMPLES, input)) {
+                                "Не удалось прочитать фрагмент HTDemucs"
+                            }
+                            runWindow(session, inputs, outputs)
+                            currentCoroutineContext().ensureActive()
+                            check(native.accumulateAiChunkPlanar(start, N_SAMPLES, plan.overlap(index), output)) {
+                                "Ошибка сборки AI-фрагмента ${index + 1}"
+                            }
+                        }
                     }
                 }
-
-                val accOk = native.accumulateAiChunkPlanar(startFrame, N_SAMPLES, overlap, outputPlanar)
-                if (!accOk) error("Ошибка сборки AI-чанка ${chunkIdx + 1}")
             }
 
-            onProgress(0.95f, "Нормализация и сохранение 4 стемов...")
+            onProgress(0.95f, "Подготовка 4 дорожек…")
+            currentCoroutineContext().ensureActive()
             if (!native.finalizeAiStems(cacheDir, trackKey)) {
                 error("Не удалось финализировать AI-стемы")
             }
             onProgress(1f, "Готово (Meta HTDemucs v4)")
         } finally {
-            runCatching { session?.close() }
             native.releaseAiStaging()
         }
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 }

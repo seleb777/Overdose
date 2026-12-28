@@ -11,7 +11,9 @@ data class LocalTrack(
     val formatTag: String,
     val durationMs: Long,
     val contentUri: Uri,
-    val directPath: String? = null
+    val directPath: String? = null,
+    val trackNumber: Int = 0,
+    val year: Int = 0
 )
 
 data class StemChannelState(
@@ -32,7 +34,8 @@ enum class StemPresetUi(val id: Int, val label: String) {
 enum class StemQualityUi(val tierId: Int, val title: String, val subtitle: String) {
     ECO(0, "Быстрый", "DSP · без модели"),
     AI_BALANCED(1, "AI Баланс", "HTDemucs · 10%"),
-    AI_STUDIO(2, "AI Студия", "HTDemucs · 25%")
+    AI_STUDIO(2, "AI Студия", "HTDemucs · 25%"),
+    AI_CUSTOM(3, "Свой режим", "HTDemucs · вручную")
 }
 
 data class LyricLine(
@@ -53,22 +56,32 @@ data class PlayerUiState(
     val selectedFormatFilter: String = "Все",
     val currentTrack: LocalTrack? = null,
     val isPlaying: Boolean = false,
+    val shuffle: Boolean = false,
     val isLoading: Boolean = false,
     val durationMs: Long = 0L,
     val waveformPeaks: List<Float> = emptyList(),
     val sourceSampleRate: Int = 0,
     val outputSampleRate: Int = 48000,
     val hasSoxBackend: Boolean = false,
+    val preferVhq: Boolean = false,
+    val loadedWithVhq: Boolean = false,
     val hasNeonSimd: Boolean = false,
     val outputDeviceName: String = "Oboe AAudio",
     val exclusiveMode: Boolean = false,
     val playbackSpeed: Float = 1.0f,
     val preservePitch: Boolean = true,
+    val stemsReady: Boolean = false,
     val isStemModeActive: Boolean = false,
+    val stemCacheBytes: Long = -1,
+    val cacheBusy: Boolean = false,
+    val useStemCache: Boolean = true,
     val isSeparatingStems: Boolean = false,
     val separationProgress: Float = 0f,
     val separationStage: String = "",
     val selectedStemQuality: StemQualityUi = StemQualityUi.AI_STUDIO,
+    val customOverlap: Int = 15,
+    val customThreads: Int = minOf(4, aiThreadLimit),
+    val loadedStemLabel: String = "",
     val isAiModelDownloaded: Boolean = false,
     val isDownloadingModel: Boolean = false,
     val modelDownloadProgress: Float = 0f,
