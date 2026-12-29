@@ -834,3 +834,46 @@ fn test_usb_pcm() {
     pack24(&mut out, f32::NAN);
     assert_eq!(out, [0, 0, 0], "Invalid samples must be silent");
 }
+
+#[test]
+fn test_rubato_vhq_f64_passband_and_stopband() {
+    let resampler = Resampler::new(ResamplerQuality::HighPrecision);
+
+    // 1. Passband flatness at 20 kHz (90.7% of 44.1 kHz Nyquist) -> 48 kHz: must be flat within 0.02 dB!
+    let src_20k = make_sine_buffer(44_100, 44_100, 20_000.0, 0.5);
+    let dst_20k = resampler
+        .process(&src_20k, 48_000)
+        .expect("44.1kHz -> 48kHz 20kHz tone");
+    assert_eq!(dst_20k.frame_count(), 48_000);
+    let mut sum_sq = 0.0_f64;
+    let mut n = 0usize;
+    for f in 8000..40_000 {
+        let s = dst_20k.samples[f * 2] as f64;
+        sum_sq += s * s;
+        n += 1;
+    }
+    let rms = (sum_sq / n as f64).sqrt();
+    let expected = 0.5 / 2.0_f64.sqrt();
+    let err_db = 20.0 * (rms / expected).log10();
+    assert!(
+        err_db.abs() < 0.02,
+        "20 kHz passband droop must be < 0.02 dB, got {err_db:.4} dB"
+    );
+
+    // 2. Stopband attenuation on 96 kHz -> 48 kHz for an ultrasonic 28 kHz tone (above 24 kHz Nyquist):
+    // must be attenuated by > 135 dB (limited only by f32 output representation).
+    let src_28k = make_sine_buffer(96_000, 96_000, 28_000.0, 1.0);
+    let dst_28k = resampler
+        .process(&src_28k, 48_000)
+        .expect("96kHz -> 48kHz 28kHz stopband");
+    assert_eq!(dst_28k.frame_count(), 48_000);
+    let mut peak = 0.0_f64;
+    for f in 8000..40_000 {
+        peak = peak.max((dst_28k.samples[f * 2] as f64).abs());
+    }
+    let atten_db = if peak > 0.0 { -20.0 * peak.log10() } else { 200.0 };
+    assert!(
+        atten_db > 135.0,
+        "28 kHz ultrasonic stopband attenuation must exceed 135 dB, got {atten_db:.1} dB (peak={peak:e})"
+    );
+}

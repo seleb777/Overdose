@@ -166,7 +166,7 @@ fn main() {
     println!(
         "Resampler: {} | Target rate: {} Hz",
         if engine.resampler().has_hq_backend() {
-            "Rubato (FFT/Sinc HQ)"
+            "Rubato VHQ (f64 FFT/Sinc)"
         } else {
             "Built-in Cubic"
         },

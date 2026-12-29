@@ -232,7 +232,7 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
             source == 0 -> "—"
             s.isStemModeActive -> "Микшер • ${rate(output)}"
             source == output -> "Без смены частоты"
-            s.hasHqResampler -> "Rubato HQ → ${rate(output)}"
+            s.hasHqResampler -> "Rubato VHQ (f64) → ${rate(output)}"
             else -> "Интерполяция → ${rate(output)}"
         },
         "Эквалайзер" to if (s.eqEnabled) "5 полос • ${s.preamp} дБ" else "Обход",

@@ -157,7 +157,7 @@ object AiStemEngine {
 
         verify(model)
         currentCoroutineContext().ensureActive()
-        onProgress(0.03f, "Подготовка 44.1 кГц (Rubato HQ)…")
+        onProgress(0.03f, "Подготовка 44.1 кГц (Rubato VHQ f64)…")
         val totalFrames = native.prepareAiMix(trackPath)
         if (totalFrames <= 0L) {
             error("Не удалось декодировать трек для AI-разбивки")
