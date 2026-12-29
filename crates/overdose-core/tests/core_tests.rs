@@ -2,9 +2,9 @@ use overdose_core::usb_pcm::{
     pack16, pack24, pack24_in_32, pack32, AsyncPacketClock, PacketClock, UsbPcmFormat,
 };
 use overdose_core::{
-    AudioBuffer, AudioDecoder, AudioEngine, AudioFormat, Equalizer, GaplessPlayer, PlaybackState,
-    Resampler, ResamplerQuality, StemId, StemPack, StemPreset, StemQualityTier,
-    StemSeparationConfig, StemSeparator,
+    AudioBuffer, AudioDecoder, AudioEngine, AudioFormat, Equalizer, FilterKind, GaplessPlayer,
+    PeqBand, PlaybackState, Resampler, ResamplerQuality, StemId, StemPack, StemPreset,
+    StemQualityTier, StemSeparationConfig, StemSeparator, SymphoniaStream, MAX_EQ_BANDS,
 };
 use std::f64::consts::TAU;
 use std::path::PathBuf;
@@ -957,4 +957,226 @@ fn test_rubato_vhq_f64_passband_and_stopband() {
         atten_db > 135.0,
         "28 kHz ultrasonic stopband attenuation must exceed 135 dB, got {atten_db:.1} dB (peak={peak:e})"
     );
+}
+
+fn measure_sine_gain_db(settings: overdose_core::EqSettings, rate: u32, freq_hz: f64) -> f64 {
+    let frames = rate as usize;
+    let signal = make_sine_buffer(rate, frames, freq_hz, 0.1);
+    let mut pcm = signal.samples.clone();
+    let mut eq = Equalizer::new();
+    eq.set(settings);
+    eq.reset();
+    eq.process(&mut pcm, frames, 2);
+
+    let start = frames; // skip first half (0.5s settling) in interleaved stereo samples
+    let mut wet = 0.0_f64;
+    let mut dry = 0.0_f64;
+    for i in start..pcm.len() {
+        wet += (pcm[i] as f64) * (pcm[i] as f64);
+        dry += (signal.samples[i] as f64) * (signal.samples[i] as f64);
+    }
+    10.0 * (wet / dry).log10()
+}
+
+#[test]
+fn test_parametric_eq_10_band_and_shelves() {
+    let rate = 48_000u32;
+
+    // 1. LowShelf +6 dB @ 200 Hz, Q = 0.7071: +6 dB deep bass, ~+3 dB at corner, ~0 dB in treble
+    let ls = Equalizer::design_peq(
+        rate,
+        true,
+        0.0,
+        &[PeqBand::new(
+            FilterKind::LowShelf,
+            200.0,
+            6.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        )],
+    );
+    assert_eq!(ls.active_count, 1);
+    let ls_low = measure_sine_gain_db(ls, rate, 30.0);
+    let ls_corner = measure_sine_gain_db(ls, rate, 200.0);
+    let ls_high = measure_sine_gain_db(ls, rate, 8000.0);
+    assert!((ls_low - 6.0).abs() < 0.15, "LowShelf 30 Hz expected ~+6 dB, got {ls_low:.3}");
+    assert!((ls_corner - 3.0).abs() < 0.1, "LowShelf corner expected ~+3 dB, got {ls_corner:.3}");
+    assert!(ls_high.abs() < 0.05, "LowShelf 8 kHz expected ~0 dB, got {ls_high:.3}");
+    assert!(
+        (ls.magnitude_db(rate, 200.0) - ls_corner).abs() < 0.05,
+        "Analytical LowShelf magnitude must match measured steady-state gain"
+    );
+
+    // 2. HighShelf -6 dB @ 4000 Hz, Q = 0.7071: ~0 dB in bass, ~-3 dB at corner, ~-6 dB in air
+    let hs = Equalizer::design_peq(
+        rate,
+        true,
+        0.0,
+        &[PeqBand::new(
+            FilterKind::HighShelf,
+            4000.0,
+            -6.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        )],
+    );
+    let hs_low = measure_sine_gain_db(hs, rate, 200.0);
+    let hs_corner = measure_sine_gain_db(hs, rate, 4000.0);
+    let hs_high = measure_sine_gain_db(hs, rate, 15_000.0);
+    assert!(hs_low.abs() < 0.05, "HighShelf 200 Hz expected ~0 dB, got {hs_low:.3}");
+    assert!((hs_corner + 3.0).abs() < 0.1, "HighShelf corner expected ~-3 dB, got {hs_corner:.3}");
+    assert!((hs_high + 6.0).abs() < 0.25, "HighShelf 15 kHz expected ~-6 dB, got {hs_high:.3}");
+
+    // 3. Narrow Peaking Q = 4.0 (+8 dB @ 2000 Hz)
+    let pk = Equalizer::design_peq(
+        rate,
+        true,
+        0.0,
+        &[PeqBand::new(FilterKind::Peaking, 2000.0, 8.0, 4.0)],
+    );
+    let pk_center = measure_sine_gain_db(pk, rate, 2000.0);
+    let pk_off = measure_sine_gain_db(pk, rate, 1000.0);
+    assert!((pk_center - 8.0).abs() < 0.05, "Narrow peak center expected +8 dB, got {pk_center:.3}");
+    assert!(pk_off.abs() < 0.4, "Narrow Q=4 peak must leave 1 kHz nearly flat, got {pk_off:.3}");
+
+    // 4. 10-band AutoEQ-like cascade, disabled band ignored, zero-gain bands skipped
+    let mut bands = PeqBand::default_bands();
+    bands[0] = PeqBand::new(FilterKind::LowShelf, 105.0, 5.5, 0.71);
+    bands[3] = PeqBand::new(FilterKind::Peaking, 250.0, -2.5, 1.8);
+    bands[5] = PeqBand {
+        kind: FilterKind::Peaking,
+        freq_hz: 1000.0,
+        gain_db: 9.0,
+        q: 1.0,
+        enabled: false, // must be ignored!
+    };
+    bands[7] = PeqBand::new(FilterKind::Peaking, 4000.0, 3.0, 2.5);
+    bands[9] = PeqBand::new(FilterKind::HighShelf, 10_000.0, -2.0, 0.71);
+
+    let full = Equalizer::design_peq(rate, true, -6.0, &bands);
+    assert_eq!(full.active_count, 4, "Zero-gain and disabled bands must be packed out");
+    assert_eq!(bands.len(), MAX_EQ_BANDS);
+
+    for probe_hz in [60.0, 250.0, 1000.0, 4000.0, 12_000.0] {
+        let predicted = full.magnitude_db(rate, probe_hz) - 6.0;
+        let measured = measure_sine_gain_db(full, rate, probe_hz);
+        assert!(
+            (predicted - measured).abs() < 0.08,
+            "10-band cascade @ {probe_hz} Hz: predicted {predicted:.3} dB vs measured {measured:.3} dB"
+        );
+    }
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04c1_1db7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn build_ogg_page(
+    header_type: u8,
+    granule_pos: u64,
+    serial: u32,
+    seq: u32,
+    packets: &[&[u8]],
+) -> Vec<u8> {
+    let mut segments = Vec::new();
+    let mut body = Vec::new();
+    for pkt in packets {
+        let mut rem = pkt.len();
+        while rem >= 255 {
+            segments.push(255u8);
+            rem -= 255;
+        }
+        segments.push(rem as u8);
+        body.extend_from_slice(pkt);
+    }
+
+    let mut page = Vec::with_capacity(27 + segments.len() + body.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0); // stream_structure_version
+    page.push(header_type);
+    page.extend_from_slice(&granule_pos.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    page.push(segments.len() as u8);
+    page.extend_from_slice(&segments);
+    page.extend_from_slice(&body);
+
+    let crc = ogg_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+#[test]
+fn test_opus_ogg_decode_and_seek() {
+    let opus_path = temp_file("test_pure.opus");
+    let raw_path = temp_file("test_pure.pcm-source"); // mimics Android staged cache path
+
+    let pre_skip: u16 = 312;
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(2); // stereo
+    opus_head.extend_from_slice(&pre_skip.to_le_bytes());
+    opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain 0 dB
+    opus_head.push(0); // mapping family 0
+
+    let mut opus_tags = Vec::new();
+    opus_tags.extend_from_slice(b"OpusTags");
+    let vendor = b"overdose-test";
+    opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    opus_tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+
+    // Valid RFC 6716 20 ms Fullband stereo CELT frame (960 frames @ 48 kHz)
+    let celt_frame: [u8; 3] = [0xFC, 0xFF, 0xFE];
+    let packet_refs: Vec<&[u8]> = vec![&celt_frame; 10]; // 10 * 960 = 9600 raw frames
+
+    let serial = 0x5150_4F4Eu32;
+    let mut ogg_bytes = Vec::new();
+    ogg_bytes.extend_from_slice(&build_ogg_page(0x02, 0, serial, 0, &[&opus_head]));
+    ogg_bytes.extend_from_slice(&build_ogg_page(0x00, 0, serial, 1, &[&opus_tags]));
+    ogg_bytes.extend_from_slice(&build_ogg_page(0x04, 9600, serial, 2, &packet_refs));
+
+    std::fs::write(&opus_path, &ogg_bytes).expect("Write Ogg Opus fixture");
+    std::fs::write(&raw_path, &ogg_bytes).expect("Write extensionless Opus fixture");
+
+    // 1. Decode .opus via AudioDecoder::decode_file
+    let decoded = AudioDecoder::decode_file(&opus_path, 2).expect("Decode Ogg Opus file");
+    assert_eq!(decoded.format.sample_rate, 48_000, "Opus decodes at 48 kHz");
+    assert_eq!(decoded.format.channels, 2, "Stereo Opus output");
+    assert_eq!(
+        decoded.frame_count(),
+        9600 - pre_skip as usize,
+        "Ogg Opus pre_skip (312 samples) must be trimmed for exact gapless length"
+    );
+
+    // 2. Content-probe without .opus extension (Android scoped-storage cache path)
+    let mut stream = SymphoniaStream::open(&raw_path, 2).expect("Probe Opus without extension");
+    assert_eq!(stream.sample_rate(), 48_000);
+    stream.seek_to_frame(1920).expect("Seek inside Ogg Opus stream");
+    let mut buf = vec![0.0_f32; 960 * 2];
+    let n = stream.read_frames(&mut buf, 960).expect("Read after Opus seek");
+    assert_eq!(n, 960);
+
+    // 3. Full streaming AudioEngine playback of .opus
+    let engine = AudioEngine::new(48_000);
+    engine.load_track(&opus_path, false).expect("Stream load Ogg Opus");
+    engine.play();
+    let mut out = vec![0.0_f32; 512 * 2];
+    assert_eq!(engine.render(&mut out, 512, 0), 512);
+    assert!(!engine.stream_failed());
+
+    let _ = std::fs::remove_file(&opus_path);
+    let _ = std::fs::remove_file(&raw_path);
 }

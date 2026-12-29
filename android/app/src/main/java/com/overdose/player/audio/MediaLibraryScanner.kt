@@ -13,7 +13,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 object MediaLibraryScanner {
-    private val supportedExtensions = setOf("flac", "mp3", "wav", "ogg")
+    private val supportedExtensions = setOf(
+        "flac", "mp3", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "mka", "webm"
+    )
 
     fun scanDeviceAudio(context: Context): List<LocalTrack> {
         val result = mutableListOf<LocalTrack>()

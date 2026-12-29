@@ -12,6 +12,7 @@ edition = "2024"
 
 [workspace.dependencies]
 symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "flac", "mp3", "wav", "ogg", "vorbis", "pcm", "aac", "alac", "isomp4", "mkv", "aiff"] }
+symphonia-opus = "0.1.3"
 rubato = "5.2"
 realfft = "3.5"
 cpal = "0.18"

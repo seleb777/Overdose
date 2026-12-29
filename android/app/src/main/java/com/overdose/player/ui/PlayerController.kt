@@ -53,7 +53,8 @@ class PlayerController(private val app: Application) {
         favorites = store.favorites(), playlists = store.playlists(),
         eqEnabled = prefs.getBoolean("eq", false),
         preamp = prefs.getFloat("preamp", 0f),
-        bands = List(5) { prefs.getFloat("band$it", 0f) },
+        peqBands = PeqStore.loadBands(prefs),
+        peqProfileName = PeqStore.loadProfileName(prefs),
         hasHqResampler = native.hasHqResampler(), hasNeonSimd = native.hasNeonSimd()
     ))
     val uiState = _uiState.asStateFlow()
@@ -63,7 +64,7 @@ class PlayerController(private val app: Application) {
     val peak = _peak.asStateFlow()
 
     init {
-        with(uiState.value) { native.configureEq(eqEnabled, preamp, bands) }
+        with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
         scope.launch {
             val model = withContext(Dispatchers.IO) { AiStemEngine.isModelDownloaded(app) }
             _uiState.update { it.copy(isAiModelDownloaded = model) }
@@ -285,7 +286,7 @@ class PlayerController(private val app: Application) {
                     }
                 }
                 loaded = true
-                with(uiState.value) { native.configureEq(eqEnabled, preamp, bands) }
+                with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
                 activeReadablePath = path
                 native.applyStemPreset(StemPresetUi.ORIGINAL.id)
                 val duration = native.totalFrames() * 1000 / native.outputSampleRate().coerceAtLeast(1)
@@ -326,7 +327,7 @@ class PlayerController(private val app: Application) {
                     val trackPath = activeReadablePath
                     usb.open(device) { negotiatedRate ->
                         val ok = if (trackPath != null) native.loadTrackAtRate(trackPath, negotiatedRate) else true
-                        if (ok) with(uiState.value) { native.configureEq(eqEnabled, preamp, bands) }
+                        if (ok) with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
                         ok
                     }
                 } else {
@@ -453,12 +454,72 @@ class PlayerController(private val app: Application) {
         _uiState.update { it.copy(amoled = amoled, reactive = reactive, dynamicColor = dynamic) }
     }
 
-    fun equalizer(enabled: Boolean, preamp: Float, bands: List<Float>) {
-        native.configureEq(enabled, preamp, bands)
-        prefs.edit().putBoolean("eq", enabled).putFloat("preamp", preamp).apply {
-            bands.forEachIndexed { index, gain -> putFloat("band$index", gain) }
-        }.apply()
-        _uiState.update { it.copy(eqEnabled = enabled, preamp = preamp, bands = bands) }
+    fun setPeq(enabled: Boolean, preamp: Float, bands: List<PeqBand>, profileName: String = "") {
+        val padded = padPeqBands(bands)
+        val clampedPreamp = preamp.coerceIn(-18f, 0f)
+        native.configurePeq(enabled, clampedPreamp, padded)
+        PeqStore.save(prefs, enabled, clampedPreamp, padded, profileName)
+        _uiState.update {
+            it.copy(
+                eqEnabled = enabled,
+                preamp = clampedPreamp,
+                peqBands = padded,
+                peqProfileName = profileName
+            )
+        }
+    }
+
+    fun applyPeqProfile(profile: PeqProfile) {
+        setPeq(true, profile.preampDb, profile.bands, profile.name)
+    }
+
+    fun importAutoEqText(text: String, sourceName: String = "AutoEQ"): Boolean {
+        val profile = AutoEqParser.parse(text, sourceName)
+        if (profile == null) {
+            _uiState.update { it.copy(statusMessage = "Не удалось распознать формат AutoEQ / ParametricEQ") }
+            return false
+        }
+        applyPeqProfile(profile)
+        val activeCount = profile.bands.count { it.enabled && kotlin.math.abs(it.gainDb) >= 1e-4f }
+        _uiState.update {
+            it.copy(statusMessage = "Профиль «${profile.name}» ($activeCount пол., ${formatDb(profile.preampDb)})")
+        }
+        return true
+    }
+
+    fun importAutoEqUri(uri: Uri) {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    var name = "AutoEQ"
+                    app.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                name = c.getString(idx)?.substringBeforeLast('.')?.ifBlank { name } ?: name
+                            }
+                        }
+                    }
+                    val text = app.contentResolver.openInputStream(uri)?.use { stream ->
+                        val buf = ByteArray(131_072)
+                        val n = stream.read(buf)
+                        if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                    }.orEmpty()
+                    name to text
+                }.getOrNull()
+            }
+            if (loaded == null || loaded.second.isBlank()) {
+                _uiState.update { it.copy(statusMessage = "Не удалось прочитать файл AutoEQ") }
+                return@launch
+            }
+            importAutoEqText(loaded.second, loaded.first)
+        }
     }
 
     fun toggleExclusiveMode() {

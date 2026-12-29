@@ -32,13 +32,33 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
     fun peak() = nativePeak(handle)
     fun failed() = nativeFailed(handle)
     fun outputRunning() = nativeRunning(handle)
-    fun configureEq(enabled: Boolean, preamp: Float, bands: List<Float>) =
-        nativeConfigureEq(handle, enabled, preamp, bands.toFloatArray())
+    fun configurePeq(enabled: Boolean, preamp: Float, bands: List<PeqBand>) {
+        if (handle == 0L) return
+        val count = bands.size.coerceAtMost(PEQ_BAND_COUNT)
+        val kinds = IntArray(count) { bands[it].kind.id }
+        val freqs = FloatArray(count) { bands[it].freqHz }
+        val gains = FloatArray(count) { bands[it].gainDb }
+        val qs = FloatArray(count) { bands[it].q }
+        var mask = 0
+        for (i in 0 until count) {
+            if (bands[i].enabled) mask = mask or (1 shl i)
+        }
+        nativeConfigurePeq(handle, enabled, preamp, kinds, freqs, gains, qs, mask)
+    }
 
     private external fun nativePeak(handle: Long): Float
     private external fun nativeFailed(handle: Long): Boolean
     private external fun nativeRunning(handle: Long): Boolean
-    private external fun nativeConfigureEq(handle: Long, enabled: Boolean, preamp: Float, bands: FloatArray)
+    private external fun nativeConfigurePeq(
+        handle: Long,
+        enabled: Boolean,
+        preamp: Float,
+        kinds: IntArray,
+        freqs: FloatArray,
+        gains: FloatArray,
+        qs: FloatArray,
+        enabledMask: Int
+    )
 
     fun startOutput(exclusive: Boolean): Boolean =
         if (handle != 0L) nativeStartOutput(handle, exclusive) else false

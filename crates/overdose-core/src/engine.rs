@@ -1,5 +1,5 @@
 use crate::decoder::{AudioDecoder, SymphoniaStream};
-use crate::equalizer::{EqGains, Equalizer};
+use crate::equalizer::{EqGains, Equalizer, PeqBand};
 use crate::resampler::{Resampler, ResamplerQuality, StreamingResampler};
 use crate::stem_mixer::StemMixer;
 use crate::stem_separator::{
@@ -902,6 +902,11 @@ impl AudioEngine {
 
     pub fn configure_eq(&self, enabled: bool, preamp: f32, gains: EqGains) {
         let settings = Equalizer::design(self.output_sample_rate(), enabled, preamp, gains);
+        self.set_eq_settings(settings);
+    }
+
+    pub fn configure_peq(&self, enabled: bool, preamp: f32, bands: &[PeqBand]) {
+        let settings = Equalizer::design_peq(self.output_sample_rate(), enabled, preamp, bands);
         self.set_eq_settings(settings);
     }
 

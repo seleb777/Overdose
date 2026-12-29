@@ -14,7 +14,9 @@ pub use decoder::{AudioDecoder, SymphoniaStream};
 #[cfg(feature = "desktop-audio")]
 pub use desktop_output::DesktopAudioOutput;
 pub use engine::AudioEngine;
-pub use equalizer::{EqGains, EqSettings, Equalizer};
+pub use equalizer::{
+    EqGains, EqSettings, Equalizer, Filter, FilterKind, PeqBand, DEFAULT_PEQ_FREQS, MAX_EQ_BANDS,
+};
 pub use gapless::GaplessPlayer;
 pub use resampler::{Resampler, ResamplerQuality, StreamingResampler};
 pub use stem_mixer::{StemControlSnapshot, StemMixer};

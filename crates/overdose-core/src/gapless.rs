@@ -1,5 +1,5 @@
 use crate::engine::AudioEngine;
-use crate::equalizer::{EqGains, Equalizer};
+use crate::equalizer::{EqGains, Equalizer, PeqBand};
 use crate::types::PlaybackState;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,6 +140,13 @@ impl GaplessPlayer {
 
     pub fn configure_eq(&self, enabled: bool, preamp: f32, gains: EqGains) {
         let settings = Equalizer::design(self.active().output_sample_rate(), enabled, preamp, gains);
+        let _gate = self.gate.lock().unwrap();
+        self.active().set_eq_settings(settings);
+    }
+
+    pub fn configure_peq(&self, enabled: bool, preamp: f32, bands: &[PeqBand]) {
+        let settings =
+            Equalizer::design_peq(self.active().output_sample_rate(), enabled, preamp, bands);
         let _gate = self.gate.lock().unwrap();
         self.active().set_eq_settings(settings);
     }

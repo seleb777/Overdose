@@ -2,15 +2,30 @@ use crate::types::{sanitize_pcm, AudioBuffer, AudioFormat, Error, Result};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use symphonia::core::audio::sample::Sample;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder as SymphoniaAudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
+
+static CODEC_REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+
+fn codec_registry() -> &'static CodecRegistry {
+    CODEC_REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        registry
+    })
+}
 
 fn read_u16_le(p: &[u8]) -> u16 {
     u16::from_le_bytes([p[0], p[1]])
@@ -20,7 +35,8 @@ fn read_u32_le(p: &[u8]) -> u32 {
     u32::from_le_bytes([p[0], p[1], p[2], p[3]])
 }
 
-/// Streaming pure-Rust audio decoder powered by Symphonia (FLAC, MP3, WAV, OGG Vorbis, AAC, ALAC, AIFF, MKV/MP4).
+/// Streaming pure-Rust audio decoder powered by Symphonia + symphonia-opus
+/// (FLAC, MP3, WAV, OGG Vorbis, Opus, AAC, ALAC, AIFF, MKV/WebM/MP4).
 pub struct SymphoniaStream {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn SymphoniaAudioDecoder>,
@@ -34,6 +50,8 @@ pub struct SymphoniaStream {
     raw_scratch: Vec<f32>,
     leftover: Vec<f32>,
     leftover_pos: usize,
+    opus_delay: u64,
+    opus_delay_pending: u64,
     skip_frames: u64,
     eof: bool,
 }
@@ -60,7 +78,7 @@ impl SymphoniaStream {
             .probe(&hint, mss, fmt_opts, meta_opts)
             .map_err(|e| {
                 Error::new(format!(
-                    "Failed to probe audio file '{}' (supported: FLAC, MP3, WAV, OGG Vorbis, AAC, ALAC, AIFF): {e}",
+                    "Failed to probe audio file '{}' (supported: FLAC, MP3, WAV, OGG Vorbis, Opus, AAC, ALAC, AIFF): {e}",
                     path.display()
                 ))
             })?;
@@ -80,15 +98,39 @@ impl SymphoniaStream {
                 ))
             })?;
 
-        let sample_rate = audio_params.sample_rate.ok_or_else(|| {
-            Error::new(format!(
-                "Audio file '{}' has unknown sample rate",
-                path.display()
-            ))
-        })?;
-        let native_channels = audio_params
+        let track_id = track.id;
+        let start_ts = track.start_ts.get();
+        let time_base = track.time_base;
+        let track_num_frames = track.num_frames;
+        let track_duration = track.duration;
+        let track_delay = track.delay.unwrap_or(0) as u64;
+        let is_opus = audio_params.codec == CODEC_ID_OPUS;
+
+        let decoder = codec_registry()
+            .make_audio_decoder(audio_params, &dec_opts)
+            .map_err(|e| {
+                Error::new(format!(
+                    "Failed to initialize audio decoder for '{}': {e}",
+                    path.display()
+                ))
+            })?;
+
+        // Prefer the decoder's resolved parameters (e.g. Opus always outputs 48 kHz
+        // even when a container omits sample_rate or stores the original input rate).
+        let resolved_params = decoder.codec_params();
+        let sample_rate = resolved_params
+            .sample_rate
+            .or(audio_params.sample_rate)
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "Audio file '{}' has unknown sample rate",
+                    path.display()
+                ))
+            })?;
+        let native_channels = resolved_params
             .channels
             .as_ref()
+            .or(audio_params.channels.as_ref())
             .map(|c| c.count() as u16)
             .unwrap_or(0);
 
@@ -105,13 +147,19 @@ impl SymphoniaStream {
             requested_channels
         };
 
-        let track_id = track.id;
-        let start_ts = track.start_ts.get();
-        let time_base = track.time_base;
+        let opus_delay = if is_opus && track_delay > 0 {
+            if sample_rate == 48_000 {
+                track_delay
+            } else {
+                (track_delay * sample_rate as u64) / 48_000
+            }
+        } else {
+            0
+        };
 
-        let total_frames = if let Some(n) = track.num_frames {
+        let raw_total_frames = if let Some(n) = track_num_frames {
             n
-        } else if let (Some(dur), Some(tb)) = (track.duration, time_base) {
+        } else if let (Some(dur), Some(tb)) = (track_duration, time_base) {
             if tb.numer.get() == 1 && tb.denom.get() == sample_rate {
                 dur.get()
             } else {
@@ -121,15 +169,7 @@ impl SymphoniaStream {
         } else {
             0
         };
-
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(audio_params, &dec_opts)
-            .map_err(|e| {
-                Error::new(format!(
-                    "Failed to initialize audio decoder for '{}': {e}",
-                    path.display()
-                ))
-            })?;
+        let total_frames = raw_total_frames.saturating_sub(opus_delay);
 
         Ok(Self {
             format,
@@ -144,6 +184,8 @@ impl SymphoniaStream {
             raw_scratch: Vec::new(),
             leftover: Vec::new(),
             leftover_pos: 0,
+            opus_delay,
+            opus_delay_pending: opus_delay,
             skip_frames: 0,
             eof: false,
         })
@@ -175,6 +217,7 @@ impl SymphoniaStream {
         } else {
             target_frame
         };
+        let raw_target_frame = clamped_frame.saturating_add(self.opus_delay);
 
         let is_frame_timebase = matches!(
             self.time_base,
@@ -182,13 +225,13 @@ impl SymphoniaStream {
         );
 
         let seek_to = if is_frame_timebase || self.time_base.is_none() {
-            let ts = Timestamp::new(self.start_ts.saturating_add(clamped_frame as i64));
+            let ts = Timestamp::new(self.start_ts.saturating_add(raw_target_frame as i64));
             SeekTo::Timestamp {
                 ts,
                 track_id: self.track_id,
             }
         } else {
-            let secs = clamped_frame as f64 / self.sample_rate as f64;
+            let secs = raw_target_frame as f64 / self.sample_rate as f64;
             let whole = secs.floor() as i64;
             let nanos = ((secs - whole as f64) * 1_000_000_000.0).clamp(0.0, 999_999_999.0) as u32;
             SeekTo::Time {
@@ -205,6 +248,7 @@ impl SymphoniaStream {
         self.decoder.reset();
         self.leftover.clear();
         self.leftover_pos = 0;
+        self.opus_delay_pending = 0;
         self.eof = false;
 
         let delta_ticks = seeked.required_ts.get().saturating_sub(seeked.actual_ts.get());
@@ -300,34 +344,60 @@ impl SymphoniaStream {
             audio_buf.copy_to_slice_interleaved(&mut self.raw_scratch);
             sanitize_pcm(&mut self.raw_scratch);
 
-            // Skip leading frames after coarse packet seek.
+            // Apply packet gapless trimming (encoder delay / EOF padding) for decoders
+            // such as symphonia-opus that return the full untrimmed frame block.
             let mut start_frame = 0usize;
-            if self.skip_frames > 0 {
-                let to_skip = (self.skip_frames as usize).min(frames);
-                self.skip_frames -= to_skip as u64;
-                start_frame = to_skip;
-                if start_frame >= frames {
-                    continue;
+            let mut end_frame = frames;
+            let trim_start = packet.trim_start.get() as usize;
+            let trim_end = packet.trim_end.get() as usize;
+            let expected_untrimmed = (packet.dur.get() as usize)
+                .saturating_add(trim_start)
+                .saturating_add(trim_end);
+            if (trim_start > 0 || trim_end > 0) && expected_untrimmed == frames {
+                start_frame = trim_start.min(frames);
+                end_frame = frames.saturating_sub(trim_end).max(start_frame);
+                if trim_start > 0 && self.opus_delay_pending > 0 {
+                    self.opus_delay_pending =
+                        self.opus_delay_pending.saturating_sub(trim_start as u64);
                 }
             }
 
-            let valid_frames = frames - start_frame;
+            // Trim RFC 7845 OpusHead pre_skip if the container exposed track.delay without packet.trim_start.
+            if self.opus_delay_pending > 0 {
+                let avail = end_frame - start_frame;
+                let to_skip = (self.opus_delay_pending as usize).min(avail);
+                self.opus_delay_pending -= to_skip as u64;
+                start_frame += to_skip;
+            }
+
+            // Skip leading frames after coarse packet seek.
+            if self.skip_frames > 0 {
+                let avail = end_frame - start_frame;
+                let to_skip = (self.skip_frames as usize).min(avail);
+                self.skip_frames -= to_skip as u64;
+                start_frame += to_skip;
+            }
+            if start_frame >= end_frame {
+                continue;
+            }
+
+            let valid_frames = end_frame - start_frame;
             self.leftover.clear();
             self.leftover_pos = 0;
             self.leftover.reserve(valid_frames * out_ch);
 
             if in_ch == out_ch {
                 self.leftover
-                    .extend_from_slice(&self.raw_scratch[start_frame * in_ch..frames * in_ch]);
+                    .extend_from_slice(&self.raw_scratch[start_frame * in_ch..end_frame * in_ch]);
             } else if in_ch == 1 && out_ch == 2 {
-                for f in start_frame..frames {
+                for f in start_frame..end_frame {
                     let s = self.raw_scratch[f];
                     self.leftover.push(s);
                     self.leftover.push(s);
                 }
             } else if in_ch > 2 && out_ch == 2 {
                 // Standard stereo downmix preserving front L/R + center/surround balance.
-                for f in start_frame..frames {
+                for f in start_frame..end_frame {
                     let base = f * in_ch;
                     let mut l = self.raw_scratch[base];
                     let mut r = self.raw_scratch[base + 1];
@@ -352,7 +422,7 @@ impl SymphoniaStream {
                 }
             } else {
                 // General fallback: copy overlapping channels, pad extras with ch 0 or 0.0.
-                for f in start_frame..frames {
+                for f in start_frame..end_frame {
                     let base = f * in_ch;
                     for ch in 0..out_ch {
                         let v = if ch < in_ch {
@@ -600,7 +670,7 @@ impl AudioDecoder {
         Ok(())
     }
 
-    /// Decodes FLAC, MP3, WAV, OGG Vorbis, AAC, ALAC, AIFF preserving native sample rate.
+    /// Decodes FLAC, MP3, WAV, OGG Vorbis, Opus, AAC, ALAC, AIFF preserving native sample rate.
     /// Pass `requested_channels = 0` to keep native channels, or e.g. `2` for stereo.
     pub fn decode_file(path: &Path, requested_channels: u16) -> Result<AudioBuffer> {
         let mut stream = SymphoniaStream::open(path, requested_channels)?;

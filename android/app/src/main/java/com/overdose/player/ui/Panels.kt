@@ -2,11 +2,14 @@
 
 package com.overdose.player.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import com.overdose.player.R
 import androidx.compose.foundation.layout.*
@@ -33,6 +36,9 @@ import androidx.compose.ui.unit.sp
 import com.overdose.player.audio.*
 import com.overdose.player.ui.theme.*
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 @Composable
@@ -41,7 +47,15 @@ internal fun Settings(s: PlayerUiState, player: PlayerController, open: (Sheet) 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("Настройки", style = Display, color = Ink)
         SectionTitle("Звук")
-        Action(Icons.Rounded.Equalizer, "Эквалайзер", if (s.eqEnabled) "Включён" else "Обход") { open(Sheet.Eq) }
+        Action(
+            Icons.Rounded.Equalizer,
+            "Эквалайзер",
+            if (s.eqEnabled) {
+                val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
+                if (s.peqProfileName.isNotBlank()) "PEQ • ${s.peqProfileName}"
+                else "PEQ 10 полос • $active акт."
+            } else "Обход"
+        ) { open(Sheet.Eq) }
         Action(Icons.Rounded.GraphicEq, "Микшер и разделение", "DSP и HTDemucs") { open(Sheet.Mixer) }
         Action(Icons.Rounded.Speed, "Скорость", "${s.playbackSpeed}×") { open(Sheet.Speed) }
         Action(Icons.Rounded.Headphones, "Аудиотракт", s.outputDeviceName) { open(Sheet.Signal) }
@@ -235,7 +249,11 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
             s.hasHqResampler -> "Rubato VHQ (f64) → ${rate(output)}"
             else -> "Интерполяция → ${rate(output)}"
         },
-        "Эквалайзер" to if (s.eqEnabled) "5 полос • ${s.preamp} дБ" else "Обход",
+        "Эквалайзер" to if (s.eqEnabled) {
+            val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
+            val name = s.peqProfileName.takeIf { it.isNotBlank() }?.let { "$it • " } ?: ""
+            "PEQ f64 • $name$active пол. • ${formatDb(s.preamp)}"
+        } else "Обход",
         "Выход" to if (s.isPlaying) "${s.outputDeviceName} • ${rate(output)}" else s.outputDeviceName
     )
     path.forEachIndexed { index, (title, value) ->
@@ -264,22 +282,303 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
 
 @Composable
 private fun Equalizer(s: PlayerUiState, player: PlayerController) {
-    Text("Эквалайзер", style = Heading, color = Ink)
-    Toggle("Обработка сигнала", s.eqEnabled) { player.equalizer(it, s.preamp, s.bands) }
-    EqualizerCurve(s.bands, s.eqEnabled) { index, gain ->
-        player.equalizer(true, s.preamp, s.bands.toMutableList().apply { set(index, gain) })
+    var selectedBand by rememberSaveable { mutableIntStateOf(0) }
+    var showPasteDialog by rememberSaveable { mutableStateOf(false) }
+    var pasteText by rememberSaveable { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
+
+    val pickAutoEqFile = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) player.importAutoEqUri(uri)
     }
-    Text("При усилении полос уменьшите предусиление, чтобы сохранить запас по уровню.",
-        color = Subtle, fontSize = 14.sp)
-    Fader("Вход", s.preamp, -18f..0f, "${s.preamp.toInt()} дБ") {
-        player.equalizer(true, it.roundToInt().toFloat(), s.bands)
+
+    val bands = s.peqBands
+    val safeIndex = selectedBand.coerceIn(bands.indices)
+    val band = bands[safeIndex]
+    val suggestedPreamp = remember(bands, s.outputSampleRate) {
+        PeqResponse.suggestPreampDb(bands, s.outputSampleRate)
     }
-    listOf("60 Гц", "250 Гц", "1 кГц", "4 кГц", "12 кГц").forEachIndexed { i, label ->
-        Fader(label, s.bands[i], -12f..12f, "${s.bands[i].toInt()} дБ") { gain ->
-            player.equalizer(true, s.preamp, s.bands.toMutableList().apply { set(i, gain.roundToInt().toFloat()) })
+
+    fun updateBand(index: Int, updated: PeqBand) {
+        val next = bands.toMutableList().apply { set(index, updated) }
+        player.setPeq(true, s.preamp, next, "")
+    }
+
+    if (showPasteDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasteDialog = false },
+            title = { Text("Импорт AutoEQ (ParametricEQ.txt)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Вставьте профиль в формате EqualizerAPO / AutoEQ (Preamp + Filter ON PK/LSC/HSC Fc Gain Q).",
+                        color = Subtle,
+                        fontSize = 13.sp
+                    )
+                    OutlinedTextField(
+                        value = pasteText,
+                        onValueChange = { pasteText = it.take(8192) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 260.dp),
+                        placeholder = {
+                            Text(
+                                "Preamp: -5.5 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71",
+                                fontSize = 12.sp
+                            )
+                        }
+                    )
+                    TextButton(
+                        onClick = {
+                            clipboard.getText()?.text?.let { pasteText = it.take(8192) }
+                        }
+                    ) { Text("Вставить из буфера") }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (player.importAutoEqText(pasteText, "AutoEQ")) {
+                            showPasteDialog = false
+                            pasteText = ""
+                        }
+                    },
+                    enabled = pasteText.isNotBlank()
+                ) { Text("Применить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Параметрический EQ", style = Heading, color = Ink)
+            if (s.peqProfileName.isNotBlank()) {
+                Text(s.peqProfileName, color = Accent, fontSize = 13.sp)
+            }
+        }
+        Text("10 полос · f64", style = Figures, color = Subtle, fontSize = 12.sp)
+    }
+
+    Toggle("Обработка сигнала", s.eqEnabled) {
+        player.setPeq(it, s.preamp, bands, s.peqProfileName)
+    }
+
+    EqualizerCurve(
+        bands = bands,
+        selectedBand = safeIndex,
+        enabled = s.eqEnabled,
+        sampleRate = s.outputSampleRate,
+        onSelect = { selectedBand = it },
+        onDrag = { idx, freq, gain ->
+            updateBand(idx, bands[idx].copy(freqHz = freq, gainDb = gain, enabled = true))
+        }
+    )
+
+    // Preamp + static headroom hint (no DRC / loudness compression)
+    Fader("Вход", s.preamp, -18f..0f, formatDb(s.preamp)) {
+        val stepped = (it * 2f).roundToInt() / 2f
+        player.setPeq(true, stepped, bands, s.peqProfileName)
+    }
+    if (suggestedPreamp < s.preamp - 0.25f) {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "Запас без клиппинга: ${formatDb(suggestedPreamp)}",
+                color = Subtle,
+                fontSize = 13.sp
+            )
+            TextButton(onClick = { player.setPeq(true, suggestedPreamp, bands, s.peqProfileName) }) {
+                Text("Авто-запас")
+            }
         }
     }
-    TextButton(onClick = { player.equalizer(false, 0f, List(5) { 0f }) }) { Text("Сбросить и отключить") }
+
+    // AutoEQ import + built-in presets
+    Row(
+        Modifier.fillMaxWidth().padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(
+            onClick = { pickAutoEqFile.launch(arrayOf("text/plain", "*/*")) },
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Rounded.FileOpen, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("AutoEQ .txt", fontSize = 13.sp, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = { showPasteDialog = true },
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Rounded.ContentPaste, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Вставить AutoEQ", fontSize = 13.sp, maxLines = 1)
+        }
+    }
+
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        BUILTIN_PEQ_PRESETS.forEach { preset ->
+            val active = s.eqEnabled && s.peqProfileName == preset.name
+            FilterChip(
+                selected = active,
+                onClick = {
+                    if (preset.name == "Плоский") {
+                        player.setPeq(s.eqEnabled, 0f, defaultPeqBands(), preset.name)
+                    } else {
+                        player.applyPeqProfile(preset)
+                    }
+                },
+                label = { Text(preset.name, fontSize = 13.sp) }
+            )
+        }
+    }
+
+    HorizontalDivider(color = Raised, modifier = Modifier.padding(vertical = 6.dp))
+
+    // 10-band selector chips
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        bands.forEachIndexed { idx, b ->
+            val isSelected = idx == safeIndex
+            val isModified = b.enabled && abs(b.gainDb) >= 0.05f
+            val shape = RoundedCornerShape(8.dp)
+            Column(
+                Modifier
+                    .background(if (isSelected) Graphite else Color.Transparent, shape)
+                    .border(
+                        1.dp,
+                        when {
+                            isSelected -> Accent
+                            isModified -> Accent.copy(alpha = 0.45f)
+                            else -> Muted.copy(alpha = 0.35f)
+                        },
+                        shape
+                    )
+                    .clickable { selectedBand = idx }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "${idx + 1} · ${b.kind.code}",
+                    style = Figures,
+                    fontSize = 11.sp,
+                    color = if (isSelected) Accent else Subtle
+                )
+                Text(
+                    formatFreqShort(b.freqHz),
+                    style = Figures,
+                    fontSize = 13.sp,
+                    color = if (!b.enabled) Muted else Ink
+                )
+                Text(
+                    if (abs(b.gainDb) < 0.05f) "0" else String.format(Locale.US, "%+.1f", b.gainDb),
+                    style = Figures,
+                    fontSize = 11.sp,
+                    color = if (isModified) Accent else Subtle
+                )
+            }
+        }
+    }
+
+    // Selected band parametric editor
+    Spacer(Modifier.height(6.dp))
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text("Полоса ${safeIndex + 1}", style = Heading, color = Ink, fontSize = 16.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (band.enabled) "Вкл" else "Выкл", color = Subtle, fontSize = 13.sp)
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = band.enabled,
+                onCheckedChange = { updateBand(safeIndex, band.copy(enabled = it)) }
+            )
+        }
+    }
+
+    // Filter type selector: PK / LS / HS
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        PeqFilterKind.entries.forEach { kind ->
+            val selected = band.kind == kind
+            val shape = RoundedCornerShape(8.dp)
+            Box(
+                Modifier
+                    .weight(1f)
+                    .background(if (selected) Graphite else Color.Transparent, shape)
+                    .border(1.dp, if (selected) Accent else Muted.copy(alpha = 0.4f), shape)
+                    .clickable { updateBand(safeIndex, band.copy(kind = kind)) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "${kind.label} (${kind.code})",
+                    color = if (selected) Accent else Ink,
+                    fontSize = 12.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+
+    // Logarithmic frequency slider (20 Hz .. 20 kHz)
+    val freqNorm = (ln(band.freqHz.coerceIn(20f, 20_000f).toDouble() / 20.0) / ln(1000.0))
+        .toFloat().coerceIn(0f, 1f)
+    Fader("Частота", freqNorm, 0f..1f, formatFreqHz(band.freqHz)) { norm ->
+        val rawHz = (20.0 * exp(norm.coerceIn(0f, 1f) * ln(1000.0))).toFloat()
+        val snapped = when {
+            rawHz < 100f -> rawHz.roundToInt().toFloat()
+            rawHz < 1000f -> (rawHz / 5f).roundToInt() * 5f
+            rawHz < 10_000f -> (rawHz / 50f).roundToInt() * 50f
+            else -> (rawHz / 100f).roundToInt() * 100f
+        }.coerceIn(20f, 20_000f)
+        updateBand(safeIndex, band.copy(freqHz = snapped))
+    }
+
+    // Gain slider (-12.0 .. +12.0 dB, 0.5 dB step)
+    Fader("Усиление", band.gainDb.coerceIn(-12f, 12f), -12f..12f, formatDb(band.gainDb)) { g ->
+        val stepped = (g * 2f).roundToInt() / 2f
+        updateBand(safeIndex, band.copy(gainDb = stepped, enabled = true))
+    }
+
+    // Logarithmic Q slider (0.3 .. 10.0)
+    val qMin = 0.3
+    val qMax = 10.0
+    val qNorm = (ln(band.q.coerceIn(0.3f, 10f).toDouble() / qMin) / ln(qMax / qMin))
+        .toFloat().coerceIn(0f, 1f)
+    Fader("Ширина Q", qNorm, 0f..1f, String.format(Locale.US, "%.2f", band.q)) { norm ->
+        val rawQ = (qMin * exp(norm.coerceIn(0f, 1f) * ln(qMax / qMin))).toFloat()
+        val snappedQ = (rawQ * 20f).roundToInt() / 20f
+        updateBand(safeIndex, band.copy(q = snappedQ.coerceIn(0.3f, 10f)))
+    }
+
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        TextButton(onClick = {
+            updateBand(safeIndex, defaultPeqBands()[safeIndex])
+        }) { Text("Сбросить полосу") }
+        TextButton(onClick = {
+            player.setPeq(false, 0f, defaultPeqBands(), "")
+        }) { Text("Сбросить всё и отключить") }
+    }
 }
 
 @Composable
@@ -292,7 +591,11 @@ private fun Fader(name: String, value: Float, range: ClosedFloatingPointRange<Fl
             valueRange = range, thumb = {}, track = {
                 Canvas(Modifier.fillMaxWidth().height(32.dp)) {
                     val span = range.endInclusive - range.start
-                    val unity = if (range.start < 0) 0f else 1f
+                    val unity = when {
+                        range.start < 0f -> 0f
+                        range.endInclusive > 1f -> 1f
+                        else -> range.start
+                    }
                     val start = size.width * (unity - range.start) / span
                     val x = size.width * (value - range.start) / span
                     drawLine(Muted, Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())

@@ -10,6 +10,7 @@ desktop-audio = ["dep:cpal"]
 
 [dependencies]
 symphonia = { workspace = true }
+symphonia-opus = { workspace = true }
 rubato = { workspace = true }
 realfft = { workspace = true }
 cpal = { workspace = true, optional = true }

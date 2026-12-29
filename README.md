@@ -12,13 +12,13 @@
 ## Структура Cargo Workspace
 
 - **`crates/overdose-core`** — pure-Rust аудиодвижок:
-  - **Декодирование (`AudioDecoder` / `SymphoniaStream`)**: `symphonia 0.6` (`opt-simd-neon`; FLAC, MP3, WAV, OGG Vorbis, AAC/M4A, ALAC, AIFF, MKV) с сохранением нативной частоты дискретизации, защитой от невалидных float-сэмплов (`NaN`/`Inf`), точным seek по кадрам, потоковым чанковым WAV I/O (64 КБ) и расчётом огибающей волны.
+  - **Декодирование (`AudioDecoder` / `SymphoniaStream`)**: `symphonia 0.6` (`opt-simd-neon`) + pure-Rust `symphonia-opus` (FLAC, MP3, WAV, OGG Vorbis, **Opus**, AAC/M4A, ALAC, AIFF, WebM/MKV) с сохранением нативной частоты дискретизации, gapless-обрезкой `pre_skip`/padding, защитой от невалидных float-сэмплов (`NaN`/`Inf`), точным seek по кадрам, потоковым чанковым WAV I/O (64 КБ) и расчётом огибающей волны.
   - **Ресэмплер `Rubato VHQ (f64)` (`Resampler` / `StreamingResampler`)**: внутренняя точность `f64`, линейно-фазовый FFT (`BlackmanHarris2`, блок ≥ 1024 на обеих сторонах, >98.5% полосы Найквиста, >175 дБ подавления алиасинга) с компенсацией задержки фильтра, точным до кадра дренажом на EOF, чанковой офлайн-обработкой и фолбэком на 512-tap `f64` Sinc.
-  - **Потоковый движок (`AudioEngine`) и бесшовная очередь (`GaplessPlayer`)**: фоновый декодер + lock-free SPSC кольцевой буфер, 5-полосный эквалайзер (`Equalizer`) с бесшовной передачей состояния фильтров на стыке треков, изменение скорости (varispeed и OLA pitch-lock с фазовым выравниванием зёрен) и плавный 6 мс de-click.
+  - **Потоковый движок (`AudioEngine`) и бесшовная очередь (`GaplessPlayer`)**: фоновый декодер + lock-free SPSC кольцевой буфер, **10-полосный параметрический эквалайзер (`Equalizer`, `f64`)** с фильтрами `Peaking` / `LowShelf` / `HighShelf`, импортом профилей **AutoEQ** (`ParametricEQ.txt`) и бесшовной передачей состояния фильтров на стыке треков, изменение скорости (varispeed и OLA pitch-lock с фазовым выравниванием зёрен) и плавный 6 мс de-click.
   - **4-стемный микшер и сепаратор (`StemMixer` / `StemSeparator`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other` (ручной ARM64 NEON fast-path), NEON-ускоренный STFT-сепаратор на `realfft`/`rustfft` (`Eco` / `Balanced` / `Studio`), кэш WAV-стемов и нативный staging 44.1 кГц для нейросети **Meta HTDemucs v4** (ONNX Runtime).
   - **Десктопный аудиовыход (`DesktopAudioOutput`)**: `cpal` (ALSA / PipeWire / PulseAudio на Linux, WASAPI на Windows, CoreAudio на macOS).
 - **`crates/overdose-cli`** — консольный плеер (`overdose_cli`) для Linux / Windows / macOS.
-- **`crates/overdose-jni`** — нативная библиотека `liboverdose_jni.so` (`lto = "fat"`) для Android: все 47 JNI-экспортов `OverdoseNative.kt`, прямой вывод через NDK **AAudio** (`LowLatency`, `Exclusive` с фолбэком в `Shared`) и прямой изохронный USB Audio 2.0 (24-bit PCM) через Linux `usbdevfs` — без C++ и `libc++_shared.so`.
+- **`crates/overdose-jni`** — нативная библиотека `liboverdose_jni.so` (`lto = "fat"`, выравнивание 16 КБ) для Android: все 47 JNI-экспортов `OverdoseNative.kt`, прямой вывод через NDK **AAudio** (`LowLatency`, `Exclusive` с фолбэком в `Shared`) и прямой изохронный **USB Audio 2.0** (Async с explicit feedback IN / Sync / Adaptive, Clock Selector, PCM 16 / 24 / 24-in-32 / 32 бит, `GET_RANGE`) через Linux `usbdevfs` — без C++ и `libc++_shared.so`.
 
 ## Сборка и запуск (Linux / Windows / macOS)
 
@@ -32,7 +32,7 @@ cargo build --release -p overdose-cli
 # Показать доступные аудиовыходы
 ./target/release/overdose_cli --devices
 
-# Проиграть аудиофайл (FLAC / MP3 / WAV / OGG / M4A / ALAC / AIFF)
+# Проиграть аудиофайл (FLAC / OPUS / MP3 / WAV / OGG / M4A / ALAC / AIFF)
 ./target/release/overdose_cli /path/to/track.flac --rate 48000
 
 # Запустить встроенную проверку 4-стемного микшера и ресэмплера

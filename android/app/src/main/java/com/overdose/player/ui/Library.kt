@@ -117,7 +117,7 @@ internal fun Library(
                 placeholder = { Text("Трек, артист или альбом") },
                 trailingIcon = { if (state.searchQuery.isNotEmpty())
                     Tool(Icons.Rounded.Close, "Очистить") { player.setSearchQuery("") } })
-            Tabs(listOf("Все", "FLAC", "MP3", "WAV", "OGG"), state.selectedFormatFilter, player::setFormatFilter)
+            Tabs(listOf("Все", "FLAC", "OPUS", "MP3", "WAV", "OGG", "M4A"), state.selectedFormatFilter, player::setFormatFilter)
         } else if (!home && group == null) {
             Tabs(Section.entries.map { it.title }, section.title) { label ->
                 section = Section.entries.first { it.title == label }

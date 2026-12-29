@@ -3,13 +3,13 @@ mod usb_output;
 
 use crate::aaudio_output::AaudioOutput;
 use crate::usb_output::{UsbOutput, UsbStartConfig};
-use jni::objects::{JFloatArray, JObject, JString};
+use jni::objects::{JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use overdose_core::usb_pcm::UsbPcmFormat;
 use overdose_core::{
-    AudioBuffer, AudioDecoder, AudioFormat, AudioOutputConfig, GaplessPlayer, PlaybackState,
-    StemId, StemPack, StemPreset, StemQualityTier,
+    AudioBuffer, AudioDecoder, AudioFormat, AudioOutputConfig, FilterKind, GaplessPlayer, PeqBand,
+    PlaybackState, StemId, StemPack, StemPreset, StemQualityTier, MAX_EQ_BANDS,
 };
 use std::f64::consts::TAU;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -212,28 +212,70 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeUsbGa
 // ============================================================================
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeConfigureEq(
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeConfigurePeq(
     env: JNIEnv,
     _this: JObject,
     handle: jlong,
     enabled: jboolean,
     preamp: jfloat,
-    bands: JFloatArray,
+    kinds: JIntArray,
+    freqs: JFloatArray,
+    gains: JFloatArray,
+    qs: JFloatArray,
+    enabled_mask: jint,
 ) {
     jni_guard((), || {
         let Some(s) = (unsafe { session_from_handle(handle) }) else {
             return;
         };
-        if bands.is_null() {
+        if kinds.is_null() || freqs.is_null() || gains.is_null() || qs.is_null() {
             return;
         }
-        if env.get_array_length(&bands).unwrap_or(0) != 5 {
+        let n_kinds = env.get_array_length(&kinds).unwrap_or(0).max(0) as usize;
+        let n_freqs = env.get_array_length(&freqs).unwrap_or(0).max(0) as usize;
+        let n_gains = env.get_array_length(&gains).unwrap_or(0).max(0) as usize;
+        let n_qs = env.get_array_length(&qs).unwrap_or(0).max(0) as usize;
+        let count = n_kinds
+            .min(n_freqs)
+            .min(n_gains)
+            .min(n_qs)
+            .min(MAX_EQ_BANDS);
+
+        let mut kind_buf = [0_i32; MAX_EQ_BANDS];
+        let mut freq_buf = [0.0_f32; MAX_EQ_BANDS];
+        let mut gain_buf = [0.0_f32; MAX_EQ_BANDS];
+        let mut q_buf = [0.0_f32; MAX_EQ_BANDS];
+
+        if count > 0
+            && (env
+                .get_int_array_region(&kinds, 0, &mut kind_buf[..count])
+                .is_err()
+                || env
+                    .get_float_array_region(&freqs, 0, &mut freq_buf[..count])
+                    .is_err()
+                || env
+                    .get_float_array_region(&gains, 0, &mut gain_buf[..count])
+                    .is_err()
+                || env
+                    .get_float_array_region(&qs, 0, &mut q_buf[..count])
+                    .is_err())
+        {
             return;
         }
-        let mut gains = [0.0_f32; 5];
-        if env.get_float_array_region(&bands, 0, &mut gains).is_ok() {
-            s.player.configure_eq(enabled == JNI_TRUE, preamp, gains);
+
+        let mut bands = [PeqBand::default(); MAX_EQ_BANDS];
+        for i in 0..count {
+            bands[i] = PeqBand {
+                kind: FilterKind::from_i32(kind_buf[i]).unwrap_or(FilterKind::Peaking),
+                freq_hz: freq_buf[i],
+                gain_db: gain_buf[i],
+                q: q_buf[i],
+                enabled: (enabled_mask & (1 << i)) != 0,
+            };
         }
+        s.player
+            .configure_peq(enabled == JNI_TRUE, preamp, &bands[..count]);
     });
 }
 
