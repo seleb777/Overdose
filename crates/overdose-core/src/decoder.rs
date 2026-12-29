@@ -1,6 +1,6 @@
 use crate::types::{sanitize_pcm, AudioBuffer, AudioFormat, Error, Result};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use symphonia::core::audio::sample::Sample;
@@ -397,7 +397,8 @@ impl AudioDecoder {
         let mut channels = 0u16;
         let mut sample_rate = 0u32;
         let mut bits_per_sample = 0u16;
-        let mut raw_data = Vec::new();
+        let mut data_offset = 0u64;
+        let mut data_size = 0usize;
         let mut offset = 12u64;
 
         while offset + 8 <= file_size {
@@ -429,18 +430,19 @@ impl AudioDecoder {
                 }
                 has_fmt = true;
             } else if &chunk_header[0..4] == b"data" {
-                raw_data.resize(chunk_size as usize, 0);
-                file.read_exact(&mut raw_data)
-                    .map_err(|_| Error::new("Truncated WAV data chunk"))?;
+                data_offset = offset;
+                data_size = chunk_size as usize;
+                file.seek(SeekFrom::Current(chunk_size as i64))
+                    .map_err(|_| Error::new("Failed to advance past WAV data chunk"))?;
                 has_data = true;
             } else {
-                std::io::Seek::seek(&mut file, std::io::SeekFrom::Current(chunk_size as i64))
+                file.seek(SeekFrom::Current(chunk_size as i64))
                     .map_err(|_| Error::new("Failed to skip WAV chunk"))?;
             }
             offset += chunk_size;
 
             if (chunk_size & 1) != 0 && offset < file_size {
-                std::io::Seek::seek(&mut file, std::io::SeekFrom::Current(1)).ok();
+                file.seek(SeekFrom::Current(1)).ok();
                 offset += 1;
             }
 
@@ -458,63 +460,72 @@ impl AudioDecoder {
 
         let bytes_per_sample = (bits_per_sample / 8) as usize;
         if bytes_per_sample == 0
-            || raw_data.is_empty()
-            || !raw_data.len().is_multiple_of(bytes_per_sample * channels as usize)
+            || data_size == 0
+            || !data_size.is_multiple_of(bytes_per_sample * channels as usize)
         {
             return Err(Error::new("Invalid WAV sample bit depth or alignment"));
         }
 
-        let total_samples = raw_data.len() / bytes_per_sample;
-        let mut samples = vec![0.0_f32; total_samples];
-
         match (audio_format, bits_per_sample) {
-            (1, 16) => {
-                const SCALE: f32 = 1.0 / 32768.0;
-                for i in 0..total_samples {
-                    let raw = i16::from_le_bytes([raw_data[i * 2], raw_data[i * 2 + 1]]);
-                    samples[i] = raw as f32 * SCALE;
-                }
-            }
-            (1, 24) => {
-                const SCALE: f32 = 1.0 / 8_388_608.0;
-                for i in 0..total_samples {
-                    let p = &raw_data[i * 3..i * 3 + 3];
-                    let mut v =
-                        (p[0] as i32) | ((p[1] as i32) << 8) | ((p[2] as i32) << 16);
-                    if (v & 0x800000) != 0 {
-                        v |= !0xFFFFFF;
-                    }
-                    samples[i] = v as f32 * SCALE;
-                }
-            }
-            (1, 32) => {
-                const SCALE: f32 = 1.0 / 2_147_483_648.0;
-                for i in 0..total_samples {
-                    let raw = i32::from_le_bytes([
-                        raw_data[i * 4],
-                        raw_data[i * 4 + 1],
-                        raw_data[i * 4 + 2],
-                        raw_data[i * 4 + 3],
-                    ]);
-                    samples[i] = raw as f32 * SCALE;
-                }
-            }
-            (3, 32) => {
-                for i in 0..total_samples {
-                    samples[i] = f32::from_le_bytes([
-                        raw_data[i * 4],
-                        raw_data[i * 4 + 1],
-                        raw_data[i * 4 + 2],
-                        raw_data[i * 4 + 3],
-                    ]);
-                }
-                sanitize_pcm(&mut samples);
-            }
+            (1, 16) | (1, 24) | (1, 32) | (3, 32) => {}
             _ => {
                 return Err(Error::new(format!(
                     "Unsupported WAV format (format={audio_format}, bits={bits_per_sample})"
                 )));
             }
+        }
+
+        file.seek(SeekFrom::Start(data_offset))
+            .map_err(|_| Error::new("Failed to seek to WAV data chunk"))?;
+
+        // Stream-decode in 65532-byte chunks (multiple of LCM(2, 3, 4) = 12) so peak RAM
+        // stays at 1x instead of holding both raw bytes and decoded f32 samples simultaneously.
+        const IO_CHUNK_BYTES: usize = 65_532;
+        let total_samples = data_size / bytes_per_sample;
+        let mut samples = Vec::with_capacity(total_samples);
+        let mut io_buf = vec![0u8; IO_CHUNK_BYTES.min(data_size)];
+        let mut remaining_bytes = data_size;
+
+        while remaining_bytes > 0 {
+            let chunk_bytes = remaining_bytes.min(io_buf.len());
+            file.read_exact(&mut io_buf[..chunk_bytes])
+                .map_err(|_| Error::new("Truncated WAV data chunk"))?;
+            let chunk = &io_buf[..chunk_bytes];
+
+            match (audio_format, bits_per_sample) {
+                (1, 16) => {
+                    const SCALE: f32 = 1.0 / 32768.0;
+                    for &p in chunk.as_chunks::<2>().0 {
+                        samples.push(i16::from_le_bytes(p) as f32 * SCALE);
+                    }
+                }
+                (1, 24) => {
+                    const SCALE: f32 = 1.0 / 8_388_608.0;
+                    for &p in chunk.as_chunks::<3>().0 {
+                        let mut v =
+                            (p[0] as i32) | ((p[1] as i32) << 8) | ((p[2] as i32) << 16);
+                        if (v & 0x800000) != 0 {
+                            v |= !0xFFFFFF;
+                        }
+                        samples.push(v as f32 * SCALE);
+                    }
+                }
+                (1, 32) => {
+                    const SCALE: f32 = 1.0 / 2_147_483_648.0;
+                    for &p in chunk.as_chunks::<4>().0 {
+                        samples.push(i32::from_le_bytes(p) as f32 * SCALE);
+                    }
+                }
+                (3, 32) => {
+                    let start = samples.len();
+                    for &p in chunk.as_chunks::<4>().0 {
+                        samples.push(f32::from_le_bytes(p));
+                    }
+                    sanitize_pcm(&mut samples[start..]);
+                }
+                _ => unreachable!(),
+            }
+            remaining_bytes -= chunk_bytes;
         }
 
         Ok(AudioBuffer {
@@ -527,7 +538,7 @@ impl AudioDecoder {
         })
     }
 
-    /// Writes interleaved float32 PCM to a standard 32-bit IEEE float WAV file.
+    /// Writes interleaved float32 PCM to a standard 32-bit IEEE float WAV file in 64 KB chunks.
     pub fn write_wav_file(path: &Path, buffer: &AudioBuffer) -> Result<()> {
         if buffer.is_empty() {
             return Err(Error::new("Cannot write empty AudioBuffer to WAV"));
@@ -539,12 +550,13 @@ impl AudioDecoder {
             std::fs::create_dir_all(parent).ok();
         }
 
-        let mut out = File::create(path).map_err(|e| {
+        let file = File::create(path).map_err(|e| {
             Error::new(format!(
                 "Failed to open output WAV file '{}': {e}",
                 path.display()
             ))
         })?;
+        let mut out = BufWriter::with_capacity(65_536, file);
 
         let channels = buffer.format.channels;
         let sample_rate = buffer.format.sample_rate;
@@ -554,29 +566,36 @@ impl AudioDecoder {
         let data_size = (buffer.samples.len() * std::mem::size_of::<f32>()) as u32;
         let riff_size = 36u32.wrapping_add(data_size);
 
-        let mut header = Vec::with_capacity(44);
-        header.extend_from_slice(b"RIFF");
-        header.extend_from_slice(&riff_size.to_le_bytes());
-        header.extend_from_slice(b"WAVE");
-        header.extend_from_slice(b"fmt ");
-        header.extend_from_slice(&16u32.to_le_bytes());
-        header.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-        header.extend_from_slice(&channels.to_le_bytes());
-        header.extend_from_slice(&sample_rate.to_le_bytes());
-        header.extend_from_slice(&byte_rate.to_le_bytes());
-        header.extend_from_slice(&block_align.to_le_bytes());
-        header.extend_from_slice(&bits_per_sample.to_le_bytes());
-        header.extend_from_slice(b"data");
-        header.extend_from_slice(&data_size.to_le_bytes());
-
+        let mut header = [0u8; 44];
+        header[0..4].copy_from_slice(b"RIFF");
+        header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        header[8..12].copy_from_slice(b"WAVE");
+        header[12..16].copy_from_slice(b"fmt ");
+        header[16..20].copy_from_slice(&16u32.to_le_bytes());
+        header[20..22].copy_from_slice(&3u16.to_le_bytes()); // IEEE float
+        header[22..24].copy_from_slice(&channels.to_le_bytes());
+        header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+        header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+        header[32..34].copy_from_slice(&block_align.to_le_bytes());
+        header[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+        header[36..40].copy_from_slice(b"data");
+        header[40..44].copy_from_slice(&data_size.to_le_bytes());
         out.write_all(&header)?;
 
-        // Write float32 samples in little-endian byte order.
-        let mut bytes = Vec::with_capacity(buffer.samples.len() * 4);
-        for &s in &buffer.samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
+        // Stream samples in 64 KB chunks without allocating a full-track byte buffer.
+        let mut chunk_bytes = [0u8; 65_536];
+        for sample_chunk in buffer.samples.chunks(16_384) {
+            let n_bytes = sample_chunk.len() * 4;
+            for (dst, &s) in chunk_bytes[..n_bytes]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(sample_chunk.iter())
+            {
+                *dst = s.to_le_bytes();
+            }
+            out.write_all(&chunk_bytes[..n_bytes])?;
         }
-        out.write_all(&bytes)?;
         out.flush()?;
         Ok(())
     }

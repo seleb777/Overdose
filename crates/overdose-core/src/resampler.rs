@@ -68,7 +68,6 @@ fn build_rubato_backend(
     src_rate: u32,
     dst_rate: u32,
     channels: usize,
-    for_oneshot: bool,
 ) -> Result<Box<dyn RubatoResampler<f64>>> {
     let sr_in = src_rate as usize;
     let sr_out = dst_rate as usize;
@@ -87,11 +86,6 @@ fn build_rubato_backend(
         } else {
             1024
         };
-        let fixed = if for_oneshot {
-            FixedSync::Both
-        } else {
-            FixedSync::Input
-        };
         let fft = Fft::<f64>::new_custom(
             sr_in,
             sr_out,
@@ -99,7 +93,7 @@ fn build_rubato_backend(
             1,
             channels,
             WindowFunction::BlackmanHarris2,
-            fixed,
+            FixedSync::Input,
         )
         .map_err(|e| Error::new(format!("Rubato VHQ FFT resampler init failed: {e}")))?;
         return Ok(Box::new(fft));
@@ -169,33 +163,20 @@ impl Resampler {
         let expected_out_frames = ((in_frames as f64) * ratio).round().max(1.0) as usize;
 
         if self.quality != ResamplerQuality::FastLinear {
-            let mut backend = build_rubato_backend(
+            // Stream in fixed chunks through f64 VHQ backend so peak scratch RAM stays
+            // tiny (~128 KB) instead of duplicating the entire track in f64.
+            let mut src = StreamingResampler::new(
                 input.format.sample_rate,
                 target_sample_rate,
                 channels,
-                true,
             )?;
-
-            let in_f64: Vec<f64> = input.samples.iter().map(|&x| x as f64).collect();
-            let in_adapter = InterleavedSlice::new(&in_f64, channels, in_frames)
-                .map_err(|e| Error::new(format!("Resampler input adapter error: {e}")))?;
-
-            let needed_out = backend
-                .process_all_needed_output_len(in_frames)
-                .max(expected_out_frames);
-            let mut out_f64 = vec![0.0_f64; needed_out * channels];
-            let mut out_adapter = InterleavedSlice::new_mut(&mut out_f64, channels, needed_out)
-                .map_err(|e| Error::new(format!("Resampler output adapter error: {e}")))?;
-
-            let (_consumed, produced) = backend
-                .process_all_into_buffer(&in_adapter, &mut out_adapter, in_frames, None)
-                .map_err(|e| Error::new(format!("Rubato resampling failed: {e}")))?;
-
-            let final_frames = expected_out_frames.min(produced);
-            let out_samples: Vec<f32> = out_f64[..final_frames * channels]
-                .iter()
-                .map(|&x| x as f32)
-                .collect();
+            let mut out_samples = Vec::with_capacity(expected_out_frames * channels);
+            const CHUNK_FRAMES: usize = 8192;
+            let chunk_samples = CHUNK_FRAMES * channels;
+            for slice in input.samples.chunks(chunk_samples) {
+                src.push(slice, &mut out_samples)?;
+            }
+            src.flush(&mut out_samples)?;
 
             return Ok(AudioBuffer {
                 format: AudioFormat {
@@ -252,7 +233,7 @@ pub struct StreamingResampler {
 
 impl StreamingResampler {
     pub fn new(src_rate: u32, dst_rate: u32, channels: usize) -> Result<Self> {
-        let backend = build_rubato_backend(src_rate, dst_rate, channels, false)?;
+        let backend = build_rubato_backend(src_rate, dst_rate, channels)?;
         let delay_to_trim = backend.output_delay();
         let max_in = backend.input_frames_max().max(2048);
         let max_out = backend.output_frames_max().max(1024);

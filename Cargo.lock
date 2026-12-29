@@ -546,6 +546,7 @@ name = "overdose-core"
 version = "0.8.0"
 dependencies = [
  "cpal",
+ "realfft",
  "rubato",
  "symphonia",
 ]

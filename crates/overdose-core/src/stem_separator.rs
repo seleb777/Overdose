@@ -1,5 +1,7 @@
 use crate::decoder::AudioDecoder;
 use crate::types::{AudioBuffer, AudioFormat, Error, Result, StemId, StemQualityTier, STEM_COUNT};
+use realfft::num_complex::Complex32;
+use realfft::RealFftPlanner;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 
@@ -40,111 +42,6 @@ impl StemPack {
 }
 
 pub type ProgressCallback<'a> = &'a dyn Fn(f32, &str);
-
-#[derive(Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    #[inline]
-    const fn new(re: f32, im: f32) -> Self {
-        Self { re, im }
-    }
-
-    #[inline]
-    fn abs(self) -> f32 {
-        self.re.hypot(self.im)
-    }
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
-    }
-}
-
-impl std::ops::Add for Complex {
-    type Output = Self;
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.re + rhs.re, self.im + rhs.im)
-    }
-}
-
-impl std::ops::Sub for Complex {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.re - rhs.re, self.im - rhs.im)
-    }
-}
-
-impl std::ops::Mul for Complex {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self::new(
-            self.re * rhs.re - self.im * rhs.im,
-            self.re * rhs.im + self.im * rhs.re,
-        )
-    }
-}
-
-impl std::ops::Mul<f32> for Complex {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: f32) -> Self {
-        Self::new(self.re * rhs, self.im * rhs)
-    }
-}
-
-/// In-place radix-2 Cooley-Tukey FFT (power-of-two length).
-fn fft(a: &mut [Complex], inverse: bool) {
-    let n = a.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            a.swap(i, j);
-        }
-    }
-
-    let mut len = 2;
-    while len <= n {
-        let angle = (if inverse { 2.0 } else { -2.0 }) * PI / len as f32;
-        let wlen = Complex::new(angle.cos(), angle.sin());
-        let half = len / 2;
-        let mut i = 0;
-        while i < n {
-            let mut w = Complex::new(1.0, 0.0);
-            for k in 0..half {
-                let u = a[i + k];
-                let v = a[i + k + half] * w;
-                a[i + k] = u + v;
-                a[i + k + half] = u - v;
-                w = w * wlen;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-
-    if inverse {
-        let inv_n = 1.0 / n as f32;
-        for x in a.iter_mut() {
-            *x = *x * inv_n;
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Biquad {
@@ -323,7 +220,8 @@ fn separate_eco_dsp(
     })
 }
 
-/// Spectral STFT Separator (Balanced = 1024-pt FFT / 50% overlap; Studio = 2048-pt FFT / 75% overlap + HPSS).
+/// Spectral STFT Separator powered by NEON-accelerated `realfft` / `rustfft`
+/// (Balanced = 1024-pt FFT / 50% overlap; Studio = 2048-pt FFT / 75% overlap + HPSS).
 fn separate_spectral_stft(
     input: &AudioBuffer,
     tier: StemQualityTier,
@@ -349,6 +247,7 @@ fn separate_spectral_stft(
     } else {
         1.0
     };
+    let inv_fft_norm = ola_norm / fft_size as f32;
 
     if let Some(cb) = on_progress {
         cb(
@@ -360,6 +259,13 @@ fn separate_spectral_stft(
             },
         );
     }
+
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(fft_size);
+    let c2r = planner.plan_fft_inverse(fft_size);
+
+    let mut scratch_fwd = r2c.make_scratch_vec();
+    let mut scratch_inv = c2r.make_scratch_vec();
 
     let mut vocals = vec![0.0_f32; frames * channels];
     let mut drums = vec![0.0_f32; frames * channels];
@@ -373,18 +279,32 @@ fn separate_spectral_stft(
             h.sqrt()
         })
         .collect();
+    let synth_win: Vec<f32> = win.iter().map(|&w| w * inv_fft_norm).collect();
 
     let num_windows = frames.div_ceil(hop_size) + 1;
-    let mut spec_l = vec![Complex::default(); fft_size];
-    let mut spec_r = vec![Complex::default(); fft_size];
-    let mut v_spec_l = vec![Complex::default(); fft_size];
-    let mut v_spec_r = vec![Complex::default(); fft_size];
-    let mut d_spec_l = vec![Complex::default(); fft_size];
-    let mut d_spec_r = vec![Complex::default(); fft_size];
-    let mut b_spec_l = vec![Complex::default(); fft_size];
-    let mut b_spec_r = vec![Complex::default(); fft_size];
-    let mut o_spec_l = vec![Complex::default(); fft_size];
-    let mut o_spec_r = vec![Complex::default(); fft_size];
+
+    // Reusable time-domain & half-spectrum buffers (zero allocations in the STFT loop)
+    let mut time_l = vec![0.0_f32; fft_size];
+    let mut time_r = vec![0.0_f32; fft_size];
+    let mut spec_l = vec![Complex32::default(); num_bins];
+    let mut spec_r = vec![Complex32::default(); num_bins];
+
+    // Vocals is identical on L & R (derived from mid channel), saving one full IFFT per window!
+    let mut v_spec = vec![Complex32::default(); num_bins];
+    let mut b_spec_l = vec![Complex32::default(); num_bins];
+    let mut b_spec_r = vec![Complex32::default(); num_bins];
+    let mut d_spec_l = vec![Complex32::default(); num_bins];
+    let mut d_spec_r = vec![Complex32::default(); num_bins];
+    let mut o_spec_l = vec![Complex32::default(); num_bins];
+    let mut o_spec_r = vec![Complex32::default(); num_bins];
+
+    let mut v_time = vec![0.0_f32; fft_size];
+    let mut b_time_l = vec![0.0_f32; fft_size];
+    let mut b_time_r = vec![0.0_f32; fft_size];
+    let mut d_time_l = vec![0.0_f32; fft_size];
+    let mut d_time_r = vec![0.0_f32; fft_size];
+    let mut o_time_l = vec![0.0_f32; fft_size];
+    let mut o_time_r = vec![0.0_f32; fft_size];
 
     let mut smooth_mag = vec![0.0_f32; num_bins];
     let mut prev_mag = vec![0.0_f32; num_bins];
@@ -392,6 +312,7 @@ fn separate_spectral_stft(
 
     let bin_hz = sr / fft_size as f32;
     let progress_step = (num_windows / 25).max(1);
+    let last_bin = num_bins - 1;
 
     for w in 0..num_windows {
         if let Some(cb) = on_progress
@@ -409,28 +330,31 @@ fn separate_spectral_stft(
         }
 
         let start_frame = w * hop_size;
-        for i in 0..fft_size {
-            let idx = start_frame + i;
-            if idx < frames {
-                let l = input.samples[idx * channels];
-                let r = if channels >= 2 {
-                    input.samples[idx * channels + 1]
-                } else {
-                    l
-                };
-                spec_l[i] = Complex::new(l * win[i], 0.0);
-                spec_r[i] = Complex::new(r * win[i], 0.0);
+        let valid_len = frames.saturating_sub(start_frame).min(fft_size);
+        for i in 0..valid_len {
+            let base = (start_frame + i) * channels;
+            let l = input.samples[base];
+            let r = if channels >= 2 {
+                input.samples[base + 1]
             } else {
-                spec_l[i] = Complex::default();
-                spec_r[i] = Complex::default();
-            }
+                l
+            };
+            let w_val = win[i];
+            time_l[i] = l * w_val;
+            time_r[i] = r * w_val;
+        }
+        if valid_len < fft_size {
+            time_l[valid_len..].fill(0.0);
+            time_r[valid_len..].fill(0.0);
         }
 
-        fft(&mut spec_l, false);
-        fft(&mut spec_r, false);
+        r2c.process_with_scratch(&mut time_l, &mut spec_l, &mut scratch_fwd)
+            .map_err(|e| Error::new(format!("STFT forward L failed: {e}")))?;
+        r2c.process_with_scratch(&mut time_r, &mut spec_r, &mut scratch_fwd)
+            .map_err(|e| Error::new(format!("STFT forward R failed: {e}")))?;
 
         for k in 0..num_bins {
-            mag[k] = 0.5 * (spec_l[k].abs() + spec_r[k].abs());
+            mag[k] = 0.5 * (spec_l[k].norm() + spec_r[k].norm());
         }
 
         for k in 0..num_bins {
@@ -440,11 +364,11 @@ fn separate_spectral_stft(
             let mid = (l + r) * 0.5;
             let side = (l - r) * 0.5;
 
-            let m_mag = mid.abs();
-            let s_mag = side.abs();
+            let m_mag = mid.norm();
+            let s_mag = side.norm();
 
             let k_prev = k.saturating_sub(1);
-            let k_next = (k + 1).min(num_bins - 1);
+            let k_next = (k + 1).min(last_bin);
             let freq_avg = (mag[k_prev] + mag[k] + mag[k_next]) / 3.0;
 
             smooth_mag[k] = 0.80 * smooth_mag[k] + 0.20 * mag[k];
@@ -511,55 +435,62 @@ fn separate_spectral_stft(
                 0.0
             };
 
-            v_spec_l[k] = v_comp;
-            v_spec_r[k] = v_comp;
+            v_spec[k] = v_comp;
             b_spec_l[k] = rem_l * (norm_bass * rem_scale);
             b_spec_r[k] = rem_r * (norm_bass * rem_scale);
             d_spec_l[k] = rem_l * (norm_drums * rem_scale);
             d_spec_r[k] = rem_r * (norm_drums * rem_scale);
             o_spec_l[k] = rem_l * (norm_other * rem_scale);
             o_spec_r[k] = rem_r * (norm_other * rem_scale);
-
-            if k > 0 && k < num_bins - 1 {
-                let mk = fft_size - k;
-                v_spec_l[mk] = v_spec_l[k].conj();
-                v_spec_r[mk] = v_spec_r[k].conj();
-                b_spec_l[mk] = b_spec_l[k].conj();
-                b_spec_r[mk] = b_spec_r[k].conj();
-                d_spec_l[mk] = d_spec_l[k].conj();
-                d_spec_r[mk] = d_spec_r[k].conj();
-                o_spec_l[mk] = o_spec_l[k].conj();
-                o_spec_r[mk] = o_spec_r[k].conj();
-            }
         }
 
-        fft(&mut v_spec_l, true);
-        fft(&mut v_spec_r, true);
-        fft(&mut b_spec_l, true);
-        fft(&mut b_spec_r, true);
-        fft(&mut d_spec_l, true);
-        fft(&mut d_spec_r, true);
-        fft(&mut o_spec_l, true);
-        fft(&mut o_spec_r, true);
+        // Enforce strictly real DC & Nyquist bins required by realfft C2R.
+        for spec in [
+            &mut v_spec,
+            &mut b_spec_l,
+            &mut b_spec_r,
+            &mut d_spec_l,
+            &mut d_spec_r,
+            &mut o_spec_l,
+            &mut o_spec_r,
+        ] {
+            spec[0].im = 0.0;
+            spec[last_bin].im = 0.0;
+        }
 
-        for i in 0..fft_size {
-            let idx = start_frame + i;
-            if idx >= frames {
-                break;
-            }
-            let scale = win[i] * ola_norm;
-            let base = idx * channels;
+        c2r.process_with_scratch(&mut v_spec, &mut v_time, &mut scratch_inv)
+            .map_err(|e| Error::new(format!("STFT inverse V failed: {e}")))?;
+        c2r.process_with_scratch(&mut b_spec_l, &mut b_time_l, &mut scratch_inv)
+            .map_err(|e| Error::new(format!("STFT inverse BL failed: {e}")))?;
+        c2r.process_with_scratch(&mut d_spec_l, &mut d_time_l, &mut scratch_inv)
+            .map_err(|e| Error::new(format!("STFT inverse DL failed: {e}")))?;
+        c2r.process_with_scratch(&mut o_spec_l, &mut o_time_l, &mut scratch_inv)
+            .map_err(|e| Error::new(format!("STFT inverse OL failed: {e}")))?;
 
-            vocals[base] += v_spec_l[i].re * scale;
-            bass[base] += b_spec_l[i].re * scale;
-            drums[base] += d_spec_l[i].re * scale;
-            other[base] += o_spec_l[i].re * scale;
+        if channels >= 2 {
+            c2r.process_with_scratch(&mut b_spec_r, &mut b_time_r, &mut scratch_inv)
+                .map_err(|e| Error::new(format!("STFT inverse BR failed: {e}")))?;
+            c2r.process_with_scratch(&mut d_spec_r, &mut d_time_r, &mut scratch_inv)
+                .map_err(|e| Error::new(format!("STFT inverse DR failed: {e}")))?;
+            c2r.process_with_scratch(&mut o_spec_r, &mut o_time_r, &mut scratch_inv)
+                .map_err(|e| Error::new(format!("STFT inverse OR failed: {e}")))?;
+        }
+
+        for i in 0..valid_len {
+            let scale = synth_win[i];
+            let base = (start_frame + i) * channels;
+            let v_s = v_time[i] * scale;
+
+            vocals[base] += v_s;
+            bass[base] += b_time_l[i] * scale;
+            drums[base] += d_time_l[i] * scale;
+            other[base] += o_time_l[i] * scale;
 
             if channels >= 2 {
-                vocals[base + 1] += v_spec_r[i].re * scale;
-                bass[base + 1] += b_spec_r[i].re * scale;
-                drums[base + 1] += d_spec_r[i].re * scale;
-                other[base + 1] += o_spec_r[i].re * scale;
+                vocals[base + 1] += v_s;
+                bass[base + 1] += b_time_r[i] * scale;
+                drums[base + 1] += d_time_r[i] * scale;
+                other[base + 1] += o_time_r[i] * scale;
             }
         }
     }
