@@ -1,23 +1,30 @@
 # Overdose
 
-Кроссплатформенный локальный аудиоплеер на **Rust** (pure-Rust аудиоядро, десктопный CLI, Android JNI + AAudio + прямой USB-ЦАП) с интерфейсом для Android на **Kotlin + Jetpack Compose**.
+Кроссплатформенный локальный аудиоплеер с нативным аудиоядром на **Rust** (`Symphonia`, `Rubato VHQ f64`, `realfft`, `cpal`, прямой Android NDK **AAudio** + **USB DAC**) и интерфейсом для Android на **Kotlin + Jetpack Compose**.
+
+## Скачать для Android (ARM64)
+
+- **Rust Preview (`0.8.0`):** [Overdose-0.8.0-rust.1-arm64.apk](https://github.com/seleb777/Overdose/releases/tag/v0.8.0-rust.1) · [Инструкция](android/README.md)
+- **Предыдущая стабильная ветка (`0.7.1`):** [v0.7.1](https://github.com/seleb777/Overdose/releases/tag/v0.7.1)
+
+<img src="docs/screenshots/0.7.0/player.png" width="270" alt="Волна"> <img src="docs/screenshots/0.7.0/lyrics.png" width="270" alt="Синхронный текст">
 
 ## Структура Cargo Workspace
 
 - **`crates/overdose-core`** — pure-Rust аудиодвижок:
-  - **Декодирование (`AudioDecoder` / `SymphoniaStream`)**: `symphonia` (FLAC, MP3, WAV, OGG Vorbis, AAC/M4A, ALAC, AIFF, MKV) с сохранением нативной частоты дискретизации, защитой от невалидных float-сэмплов (`NaN`/`Inf`), точным seek по кадрам и потоковым расчётом огибающей волны.
-  - **Высокоточный ресэмплер (`Resampler` / `StreamingResampler`)**: `rubato` (линейно-фазовый FFT / Blackman-Harris2 Sinc) с компенсацией задержки фильтра и точным до кадра дренажом на EOF.
-  - **Потоковый движок (`AudioEngine`) и бесшовная очередь (`GaplessPlayer`)**: фоновый декодер + lock-free SPSC кольцевой буфер, 5-полосный параметрический эквалайзер (`Equalizer`) с бесшовной передачей состояния фильтров на стыке треков, изменение скорости (varispeed и OLA pitch-lock с фазовым выравниванием зёрен) и плавный 6 мс de-click.
-  - **4-стемный микшер и сепаратор (`StemMixer` / `StemSeparator`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other` (с NEON SIMD на `aarch64`), режимы `Eco` / `Balanced` / `Studio`, кэш WAV-стемов и нативный staging 44.1 кГц для нейросетевой модели **Meta HTDemucs v4** (ONNX Runtime).
+  - **Декодирование (`AudioDecoder` / `SymphoniaStream`)**: `symphonia 0.6` (`opt-simd-neon`; FLAC, MP3, WAV, OGG Vorbis, AAC/M4A, ALAC, AIFF, MKV) с сохранением нативной частоты дискретизации, защитой от невалидных float-сэмплов (`NaN`/`Inf`), точным seek по кадрам, потоковым чанковым WAV I/O (64 КБ) и расчётом огибающей волны.
+  - **Ресэмплер `Rubato VHQ (f64)` (`Resampler` / `StreamingResampler`)**: внутренняя точность `f64`, линейно-фазовый FFT (`BlackmanHarris2`, блок ≥ 1024 на обеих сторонах, >98.5% полосы Найквиста, >175 дБ подавления алиасинга) с компенсацией задержки фильтра, точным до кадра дренажом на EOF, чанковой офлайн-обработкой и фолбэком на 512-tap `f64` Sinc.
+  - **Потоковый движок (`AudioEngine`) и бесшовная очередь (`GaplessPlayer`)**: фоновый декодер + lock-free SPSC кольцевой буфер, 5-полосный эквалайзер (`Equalizer`) с бесшовной передачей состояния фильтров на стыке треков, изменение скорости (varispeed и OLA pitch-lock с фазовым выравниванием зёрен) и плавный 6 мс de-click.
+  - **4-стемный микшер и сепаратор (`StemMixer` / `StemSeparator`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other` (ручной ARM64 NEON fast-path), NEON-ускоренный STFT-сепаратор на `realfft`/`rustfft` (`Eco` / `Balanced` / `Studio`), кэш WAV-стемов и нативный staging 44.1 кГц для нейросети **Meta HTDemucs v4** (ONNX Runtime).
   - **Десктопный аудиовыход (`DesktopAudioOutput`)**: `cpal` (ALSA / PipeWire / PulseAudio на Linux, WASAPI на Windows, CoreAudio на macOS).
 - **`crates/overdose-cli`** — консольный плеер (`overdose_cli`) для Linux / Windows / macOS.
-- **`crates/overdose-jni`** — нативная библиотека `liboverdose_jni.so` для Android: все 47 JNI-экспортов `OverdoseNative.kt`, прямой вывод через NDK **AAudio** (`LowLatency`, `Exclusive` с фолбэком в `Shared`) и прямой изохронный USB Audio 2.0 (24-bit PCM) через Linux `usbdevfs`.
+- **`crates/overdose-jni`** — нативная библиотека `liboverdose_jni.so` (`lto = "fat"`) для Android: все 47 JNI-экспортов `OverdoseNative.kt`, прямой вывод через NDK **AAudio** (`LowLatency`, `Exclusive` с фолбэком в `Shared`) и прямой изохронный USB Audio 2.0 (24-bit PCM) через Linux `usbdevfs` — без C++ и `libc++_shared.so`.
 
 ## Сборка и запуск (Linux / Windows / macOS)
 
 ```bash
 # Запустить все юнит- и интеграционные тесты
-cargo test --workspace
+cargo test --workspace --release
 
 # Собрать релизный CLI-плеер
 cargo build --release -p overdose-cli
