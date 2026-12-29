@@ -4,15 +4,37 @@ use rubato::{
     Async, Fft, FixedAsync, FixedSync, Indexing, Resampler as RubatoResampler,
     SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
+use rustfft::num_complex::Complex;
+use rustfft::FftPlanner;
+use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResamplerQuality {
     FastLinear,
     HighCubic,
-    /// Studio-reference pure-Rust Rubato VHQ resampler:
-    /// internal f64 linear-phase Blackman-Harris2 FFT (min block >= 1024 on both sides,
-    /// >98.5% Nyquist passband, >175 dB stopband attenuation) with f64 512-tap Sinc fallback.
+    /// Studio-reference pure-Rust f64 resampler (Rubato VHQ linear-phase FFT/Sinc
+    /// or cepstral minimum-phase Blackman-Harris2 polyphase FIR).
     HighPrecision,
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResamplerPhase {
+    /// Linear-phase Blackman-Harris2 FFT (Rubato VHQ f64, symmetric impulse).
+    #[default]
+    LinearPhase = 0,
+    /// Minimum-phase Blackman-Harris2 polyphase FIR (cepstral conversion, zero pre-ringing).
+    MinimumPhase = 1,
+}
+
+impl ResamplerPhase {
+    pub fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::LinearPhase),
+            1 => Some(Self::MinimumPhase),
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -102,7 +124,7 @@ fn build_rubato_backend(
     // Fallback for exotic prime/non-standard ratios: f64 512-tap BlackmanHarris2 cubic Sinc.
     let params = SincInterpolationParameters {
         sinc_len: 512,
-        f_cutoff: None, // auto-optimal cutoff (~0.973 for 512-pt BlackmanHarris2)
+        f_cutoff: None,
         oversampling_factor: 256,
         interpolation: SincInterpolationType::Cubic,
         window: WindowFunction::BlackmanHarris2,
@@ -116,6 +138,7 @@ fn build_rubato_backend(
 #[derive(Debug, Clone, Copy)]
 pub struct Resampler {
     quality: ResamplerQuality,
+    phase: ResamplerPhase,
 }
 
 impl Default for Resampler {
@@ -126,7 +149,14 @@ impl Default for Resampler {
 
 impl Resampler {
     pub const fn new(quality: ResamplerQuality) -> Self {
-        Self { quality }
+        Self {
+            quality,
+            phase: ResamplerPhase::LinearPhase,
+        }
+    }
+
+    pub const fn with_phase(quality: ResamplerQuality, phase: ResamplerPhase) -> Self {
+        Self { quality, phase }
     }
 
     #[inline]
@@ -139,13 +169,23 @@ impl Resampler {
         self.quality = quality;
     }
 
-    /// True because the pure-Rust Rubato VHQ (f64 FFT/Sinc) backend is always compiled in.
+    #[inline]
+    pub const fn phase(&self) -> ResamplerPhase {
+        self.phase
+    }
+
+    #[inline]
+    pub fn set_phase(&mut self, phase: ResamplerPhase) {
+        self.phase = phase;
+    }
+
+    /// True because the pure-Rust Rubato VHQ / Minimum-Phase f64 backend is always compiled in.
     #[inline]
     pub const fn has_hq_backend(&self) -> bool {
         true
     }
 
-    /// Resamples interleaved float32 PCM to `target_sample_rate` using internal f64 VHQ precision.
+    /// Resamples interleaved float32 PCM to `target_sample_rate` using internal f64 precision.
     pub fn process(&self, input: &AudioBuffer, target_sample_rate: u32) -> Result<AudioBuffer> {
         if input.is_empty() {
             return Err(Error::new("Cannot resample empty audio buffer"));
@@ -163,12 +203,11 @@ impl Resampler {
         let expected_out_frames = ((in_frames as f64) * ratio).round().max(1.0) as usize;
 
         if self.quality != ResamplerQuality::FastLinear {
-            // Stream in fixed chunks through f64 VHQ backend so peak scratch RAM stays
-            // tiny (~128 KB) instead of duplicating the entire track in f64.
-            let mut src = StreamingResampler::new(
+            let mut src = StreamingResampler::new_with_phase(
                 input.format.sample_rate,
                 target_sample_rate,
                 channels,
+                self.phase,
             )?;
             let mut out_samples = Vec::with_capacity(expected_out_frames * channels);
             const CHUNK_FRAMES: usize = 8192;
@@ -217,9 +256,7 @@ impl Resampler {
     }
 }
 
-/// Streaming studio-reference f64 sample-rate converter with automatic filter-delay trimming
-/// and exact tail flushing (zero latency offset and exact output frame count on EOF).
-pub struct StreamingResampler {
+struct LinearRubato {
     backend: Box<dyn RubatoResampler<f64>>,
     src_rate: u32,
     dst_rate: u32,
@@ -231,8 +268,8 @@ pub struct StreamingResampler {
     total_out_emitted: u64,
 }
 
-impl StreamingResampler {
-    pub fn new(src_rate: u32, dst_rate: u32, channels: usize) -> Result<Self> {
+impl LinearRubato {
+    fn new(src_rate: u32, dst_rate: u32, channels: usize) -> Result<Self> {
         let backend = build_rubato_backend(src_rate, dst_rate, channels)?;
         let delay_to_trim = backend.output_delay();
         let max_in = backend.input_frames_max().max(2048);
@@ -250,7 +287,7 @@ impl StreamingResampler {
         })
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.backend.reset();
         self.pending_in.clear();
         self.delay_to_trim = self.backend.output_delay();
@@ -276,8 +313,7 @@ impl StreamingResampler {
         }
     }
 
-    /// Feeds interleaved float32 input samples and appends resampled output samples to `out`.
-    pub fn push(&mut self, interleaved_in: &[f32], out: &mut Vec<f32>) -> Result<()> {
+    fn push(&mut self, interleaved_in: &[f32], out: &mut Vec<f32>) -> Result<()> {
         if interleaved_in.is_empty() {
             return Ok(());
         }
@@ -330,16 +366,13 @@ impl StreamingResampler {
         Ok(())
     }
 
-    /// Flushes remaining buffered input and internal filter state on EOF, producing
-    /// the exact expected frame count `round(total_in_frames * dst_rate / src_rate)`.
-    pub fn flush(&mut self, out: &mut Vec<f32>) -> Result<()> {
+    fn flush(&mut self, out: &mut Vec<f32>) -> Result<()> {
         let expected_total =
             ((self.total_in_frames as f64) * (self.dst_rate as f64) / (self.src_rate as f64))
                 .round() as u64;
 
         let mut drained = Vec::new();
 
-        // 1. Flush any partial input chunk remaining in pending_in.
         let rem_frames = self.pending_in.len() / self.channels;
         if rem_frames > 0 {
             let needed_in = self.backend.input_frames_next();
@@ -365,7 +398,6 @@ impl StreamingResampler {
             self.emit_trimmed(nbr_out, &mut drained);
         }
 
-        // 2. Pump silence chunks until all delayed output frames are emitted.
         let zero_in_frames = self.backend.input_frames_max().max(256);
         let zeros = vec![0.0_f64; zero_in_frames * self.channels];
         while self.total_out_emitted < expected_total {
@@ -397,7 +429,6 @@ impl StreamingResampler {
             self.emit_trimmed(nbr_out, &mut drained);
         }
 
-        // Truncate any overshoot beyond exact expected_total frames.
         if self.total_out_emitted > expected_total {
             let overshoot = (self.total_out_emitted - expected_total) as usize;
             let keep_samples = drained.len().saturating_sub(overshoot * self.channels);
@@ -407,5 +438,291 @@ impl StreamingResampler {
 
         out.extend_from_slice(&drained);
         Ok(())
+    }
+}
+
+/// Genuine cepstral minimum-phase Blackman-Harris2 polyphase FIR resampler (`f64`, zero pre-ringing).
+struct MinPhasePolyphase {
+    table: Vec<f64>,
+    src_rate: u32,
+    dst_rate: u32,
+    channels: usize,
+    history: Vec<f64>,
+    dropped_frames: u64,
+    total_in_frames: u64,
+    total_out_emitted: u64,
+}
+
+impl MinPhasePolyphase {
+    const TAPS: usize = 128;
+    const OVERSAMPLING: usize = 128;
+    const KERNEL_LEN: usize = Self::TAPS * Self::OVERSAMPLING + 1;
+    const FFT_LEN: usize = 65_536;
+
+    fn build_min_phase_table(src_rate: u32, dst_rate: u32) -> Vec<f64> {
+        let ratio = dst_rate as f64 / src_rate as f64;
+        let fc = 0.94 * ratio.min(1.0);
+        let fc_over = fc / (2.0 * Self::OVERSAMPLING as f64);
+        let half = (Self::KERNEL_LEN - 1) as f64 * 0.5;
+        let inv_span = 2.0 * PI / (Self::KERNEL_LEN - 1) as f64;
+
+        // 1. Build linear-phase Blackman-Harris2 windowed sinc prototype.
+        let mut h = vec![0.0_f64; Self::KERNEL_LEN];
+        let mut sum = 0.0_f64;
+        for (n, slot) in h.iter_mut().enumerate() {
+            let t = n as f64 - half;
+            let sinc = if t.abs() < 1e-12 {
+                2.0 * fc_over
+            } else {
+                (2.0 * PI * fc_over * t).sin() / (PI * t)
+            };
+            let u = inv_span * n as f64;
+            let w = 0.35875 - 0.48829 * u.cos() + 0.14128 * (2.0 * u).cos()
+                - 0.01168 * (3.0 * u).cos();
+            let val = sinc * (w * w);
+            *slot = val;
+            sum += val;
+        }
+        let norm_h = Self::OVERSAMPLING as f64 / sum.max(1e-18);
+        for v in &mut h {
+            *v *= norm_h;
+        }
+
+        // 2. Real cepstrum minimum-phase conversion (Oppenheim & Schafer / SoX -M method).
+        let mut planner = FftPlanner::<f64>::new();
+        let fft_fwd = planner.plan_fft_forward(Self::FFT_LEN);
+        let fft_inv = planner.plan_fft_inverse(Self::FFT_LEN);
+        let inv_n = 1.0 / Self::FFT_LEN as f64;
+
+        let mut buf = vec![Complex::new(0.0_f64, 0.0_f64); Self::FFT_LEN];
+        for (i, &v) in h.iter().enumerate() {
+            buf[i] = Complex::new(v, 0.0);
+        }
+
+        fft_fwd.process(&mut buf);
+        for c in &mut buf {
+            // -160 dB floor avoids -inf at stopband zeros while preserving >140 dB stopband.
+            *c = Complex::new(c.norm().max(1e-8).ln(), 0.0);
+        }
+        fft_inv.process(&mut buf);
+        for c in &mut buf {
+            *c *= inv_n;
+        }
+
+        // Causal cepstral liftering: double strictly causal quefrencies, zero anti-causal half.
+        for c in &mut buf[1..Self::FFT_LEN / 2] {
+            *c *= 2.0;
+        }
+        for c in &mut buf[Self::FFT_LEN / 2 + 1..Self::FFT_LEN] {
+            *c = Complex::new(0.0, 0.0);
+        }
+
+        fft_fwd.process(&mut buf);
+        for c in &mut buf {
+            *c = c.exp();
+        }
+        fft_inv.process(&mut buf);
+
+        let mut h_min = vec![0.0_f64; Self::KERNEL_LEN];
+        let mut min_sum = 0.0_f64;
+        for i in 0..Self::KERNEL_LEN {
+            let v = buf[i].re * inv_n;
+            h_min[i] = v;
+            if i < Self::TAPS * Self::OVERSAMPLING {
+                min_sum += v;
+            }
+        }
+        let scale = Self::OVERSAMPLING as f64 / min_sum.max(1e-18);
+
+        // Guard zeros (+2 leading, +5 trailing) for branchless cubic Hermite interpolation.
+        let mut table = vec![0.0_f64; Self::TAPS * Self::OVERSAMPLING + 8];
+        for (i, &v) in h_min.iter().enumerate() {
+            table[2 + i] = v * scale;
+        }
+        table
+    }
+
+    fn new(src_rate: u32, dst_rate: u32, channels: usize) -> Result<Self> {
+        if src_rate == 0 || dst_rate == 0 || channels == 0 || channels > 8 {
+            return Err(Error::new("Invalid minimum-phase resampler parameters"));
+        }
+        let table = Self::build_min_phase_table(src_rate, dst_rate);
+        Ok(Self {
+            table,
+            src_rate,
+            dst_rate,
+            channels,
+            history: vec![0.0_f64; Self::TAPS * channels],
+            dropped_frames: 0,
+            total_in_frames: 0,
+            total_out_emitted: 0,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.history.clear();
+        self.history.resize(Self::TAPS * self.channels, 0.0);
+        self.dropped_frames = 0;
+        self.total_in_frames = 0;
+        self.total_out_emitted = 0;
+    }
+
+    fn process_available(&mut self, out: &mut Vec<f32>, limit_total: Option<u64>) {
+        let ch = self.channels;
+        let avail_real = (self.history.len() / ch).saturating_sub(Self::TAPS);
+        if avail_real == 0 {
+            return;
+        }
+
+        let mut acc = [0.0_f64; 8];
+        loop {
+            if let Some(limit) = limit_total
+                && self.total_out_emitted >= limit
+            {
+                break;
+            }
+            let abs_pos =
+                (self.total_out_emitted as f64) * (self.src_rate as f64) / (self.dst_rate as f64);
+            let local_pos = abs_pos - self.dropped_frames as f64;
+            if local_pos < 0.0 {
+                break;
+            }
+            let base_real = local_pos.floor() as usize;
+            if base_real >= avail_real {
+                break;
+            }
+            let base_in = Self::TAPS + base_real;
+            let frac = local_pos - base_real as f64;
+            let phase_f = frac * Self::OVERSAMPLING as f64;
+            let p = (phase_f.floor() as usize).min(Self::OVERSAMPLING - 1);
+            let mu = phase_f - p as f64;
+            let mu2 = mu * mu;
+            let mu3 = mu2 * mu;
+            let w0 = -0.5 * mu3 + mu2 - 0.5 * mu;
+            let w1 = 1.5 * mu3 - 2.5 * mu2 + 1.0;
+            let w2 = -1.5 * mu3 + 2.0 * mu2 + 0.5 * mu;
+            let w3 = 0.5 * mu3 - 0.5 * mu2;
+
+            acc[..ch].fill(0.0);
+            for k in 0..Self::TAPS {
+                let off = 2 + k * Self::OVERSAMPLING + p;
+                let coeff = w0 * self.table[off - 1]
+                    + w1 * self.table[off]
+                    + w2 * self.table[off + 1]
+                    + w3 * self.table[off + 2];
+                let s_base = (base_in - k) * ch;
+                for c in 0..ch {
+                    acc[c] += self.history[s_base + c] * coeff;
+                }
+            }
+            for &v in &acc[..ch] {
+                out.push(v as f32);
+            }
+            self.total_out_emitted += 1;
+        }
+
+        let next_abs =
+            (self.total_out_emitted as f64) * (self.src_rate as f64) / (self.dst_rate as f64);
+        let consumed = (next_abs - self.dropped_frames as f64).floor().max(0.0) as usize;
+        if consumed >= 4096 {
+            self.history.drain(..consumed * ch);
+            self.dropped_frames += consumed as u64;
+        }
+    }
+
+    fn push(&mut self, interleaved_in: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        if interleaved_in.is_empty() {
+            return Ok(());
+        }
+        let in_frames = interleaved_in.len() / self.channels;
+        if in_frames == 0 {
+            return Ok(());
+        }
+        self.total_in_frames += in_frames as u64;
+        self.history.reserve(in_frames * self.channels);
+        for &s in &interleaved_in[..in_frames * self.channels] {
+            self.history.push(s as f64);
+        }
+        self.process_available(out, None);
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        let expected_total =
+            ((self.total_in_frames as f64) * (self.dst_rate as f64) / (self.src_rate as f64))
+                .round() as u64;
+
+        if self.total_out_emitted < expected_total {
+            let step = self.src_rate as f64 / self.dst_rate as f64;
+            let pad_frames = Self::TAPS
+                + ((expected_total - self.total_out_emitted) as f64 * step).ceil() as usize
+                + 16;
+            self.history
+                .resize(self.history.len() + pad_frames * self.channels, 0.0);
+            self.process_available(out, Some(expected_total));
+        }
+
+        if self.total_out_emitted > expected_total {
+            let overshoot = (self.total_out_emitted - expected_total) as usize;
+            let keep_samples = out.len().saturating_sub(overshoot * self.channels);
+            out.truncate(keep_samples);
+            self.total_out_emitted = expected_total;
+        }
+        Ok(())
+    }
+}
+
+enum StreamingBackend {
+    Linear(LinearRubato),
+    MinPhase(MinPhasePolyphase),
+}
+
+/// Streaming studio-reference f64 sample-rate converter with selectable phase mode
+/// (`LinearPhase` Rubato VHQ FFT/Sinc or `MinimumPhase` cepstral Blackman-Harris2 FIR).
+pub struct StreamingResampler {
+    backend: StreamingBackend,
+}
+
+impl StreamingResampler {
+    pub fn new(src_rate: u32, dst_rate: u32, channels: usize) -> Result<Self> {
+        Self::new_with_phase(src_rate, dst_rate, channels, ResamplerPhase::LinearPhase)
+    }
+
+    pub fn new_with_phase(
+        src_rate: u32,
+        dst_rate: u32,
+        channels: usize,
+        phase: ResamplerPhase,
+    ) -> Result<Self> {
+        let backend = match phase {
+            ResamplerPhase::LinearPhase => {
+                StreamingBackend::Linear(LinearRubato::new(src_rate, dst_rate, channels)?)
+            }
+            ResamplerPhase::MinimumPhase => {
+                StreamingBackend::MinPhase(MinPhasePolyphase::new(src_rate, dst_rate, channels)?)
+            }
+        };
+        Ok(Self { backend })
+    }
+
+    pub fn reset(&mut self) {
+        match &mut self.backend {
+            StreamingBackend::Linear(b) => b.reset(),
+            StreamingBackend::MinPhase(b) => b.reset(),
+        }
+    }
+
+    pub fn push(&mut self, interleaved_in: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        match &mut self.backend {
+            StreamingBackend::Linear(b) => b.push(interleaved_in, out),
+            StreamingBackend::MinPhase(b) => b.push(interleaved_in, out),
+        }
+    }
+
+    pub fn flush(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        match &mut self.backend {
+            StreamingBackend::Linear(b) => b.flush(out),
+            StreamingBackend::MinPhase(b) => b.flush(out),
+        }
     }
 }

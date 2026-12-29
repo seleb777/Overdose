@@ -46,7 +46,7 @@ internal enum class Page(val title: String, val icon: ImageVector) {
     Settings("Настройки", Icons.Rounded.Settings)
 }
 
-internal enum class Sheet { Ratings, Info, Queue, Mixer, Speed, Lyrics, Signal, Eq, Playlist }
+internal enum class Sheet { Ratings, Info, Queue, Mixer, Speed, Lyrics, Signal, Eq, Playlist, Artist }
 
 @Composable
 fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Unit, onPickAudioFile: () -> Unit) {
@@ -63,6 +63,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
     var page by rememberSaveable { mutableStateOf(Page.Home) }
     var sheet by rememberSaveable { mutableStateOf<Sheet?>(null) }
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedArtist by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = remember(selectedKey, state.tracks, track) {
         selectedKey?.let { k -> state.tracks.find { it.key == k } ?: track?.takeIf { it.key == k } }
     }
@@ -85,6 +86,10 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
     val menu: (LocalTrack) -> Unit = {
         selectedKey = it.key
         sheet = Sheet.Info
+    }
+    val openArtist: (String) -> Unit = { artistName ->
+        selectedArtist = artistName
+        sheet = Sheet.Artist
     }
     val play: (LocalTrack, List<LocalTrack>) -> Unit = { item, queue ->
         viewModel.playTrack(item, queue)
@@ -164,7 +169,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
                             shape = RoundedCornerShape(topStart = radius, topEnd = radius)
                         } else shape = androidx.compose.ui.graphics.RectangleShape
                     }.background(background)) {
-                        PlayerScreen(state, track, viewModel, art, motion, sheet == null && expanded, fit, { fit = !fit }, { displayPlayer(false) }, open)
+                        PlayerScreen(state, track, viewModel, art, motion, sheet == null && expanded, fit, { fit = !fit }, { displayPlayer(false) }, open, openArtist)
                     }
                 }
             }
@@ -175,7 +180,7 @@ fun OverdoseApp(viewModel: PlayerController, onRequestAudioPermission: () -> Uni
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 scrimColor = Color.Black.copy(alpha = .74f),
                 containerColor = Panel, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
-                Panels(active, state, viewModel, selected, play, { sheet = it })
+                Panels(active, state, viewModel, selected, selectedArtist, play, menu, openArtist, { sheet = it })
             }
         }
     }

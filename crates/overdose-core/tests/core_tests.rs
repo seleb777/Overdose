@@ -2,9 +2,10 @@ use overdose_core::usb_pcm::{
     pack16, pack24, pack24_in_32, pack32, AsyncPacketClock, PacketClock, UsbPcmFormat,
 };
 use overdose_core::{
-    AudioBuffer, AudioDecoder, AudioEngine, AudioFormat, Equalizer, FilterKind, GaplessPlayer,
-    PeqBand, PlaybackState, Resampler, ResamplerQuality, StemId, StemPack, StemPreset,
-    StemQualityTier, StemSeparationConfig, StemSeparator, SymphoniaStream, MAX_EQ_BANDS,
+    AudioBuffer, AudioDecoder, AudioEngine, AudioFormat, Crossfeed, CrossfeedPreset, Equalizer,
+    FilterKind, GaplessPlayer, PeqBand, PlaybackState, Resampler, ResamplerPhase,
+    ResamplerQuality, StemId, StemPack, StemPreset, StemQualityTier, StemSeparationConfig,
+    StemSeparator, SymphoniaStream, MAX_EQ_BANDS,
 };
 use std::f64::consts::TAU;
 use std::path::PathBuf;
@@ -65,6 +66,10 @@ fn test_wav_and_symphonia_decode_round_trip() {
     AudioDecoder::write_wav_file(&temp_path, &src).expect("WAV write should succeed");
 
     let decoded = AudioDecoder::decode_file(&temp_path, 0).expect("decode_file should succeed on WAV");
+    let stream = SymphoniaStream::open(&temp_path, 0).expect("SymphoniaStream open WAV");
+    assert_eq!(stream.bits_per_sample(), 32, "32-bit float WAV must report 32 bps");
+    assert!(stream.bitrate_kbps() > 2000, "44.1k stereo float WAV bitrate must be >2000 kbps");
+    drop(stream);
     let _ = std::fs::remove_file(&temp_path);
 
     assert_eq!(decoded.format.sample_rate, 44_100, "Decoded sample rate must preserve native 44100 Hz");
@@ -1179,4 +1184,254 @@ fn test_opus_ogg_decode_and_seek() {
 
     let _ = std::fs::remove_file(&opus_path);
     let _ = std::fs::remove_file(&raw_path);
+}
+
+#[test]
+fn test_crossfeed_bs2b() {
+    let rate = 48_000u32;
+    let frames = 48_000usize;
+
+    // 1. Off is bit-exact bypass
+    let mono = make_sine_buffer(rate, frames, 1000.0, 0.4);
+    let mut pcm = mono.samples.clone();
+    let mut cf = Crossfeed::new();
+    cf.process(&mut pcm, frames, 2);
+    assert_eq!(pcm, mono.samples, "Disabled crossfeed must be bit-exact bypass");
+
+    // 2. Mono invariance (L == R) across all presets & frequencies: < 0.001 dB error
+    for preset in [
+        CrossfeedPreset::Default,
+        CrossfeedPreset::Cmoy,
+        CrossfeedPreset::Jmeier,
+    ] {
+        for freq in [100.0, 1000.0, 10_000.0] {
+            let sig = make_sine_buffer(rate, frames, freq, 0.3);
+            let mut buf = sig.samples.clone();
+            let mut xfeed = Crossfeed::new();
+            xfeed.set(Crossfeed::design(rate, preset));
+            xfeed.reset();
+            xfeed.process(&mut buf, frames, 2);
+            let mut wet = 0.0_f64;
+            let mut dry = 0.0_f64;
+            for i in frames..buf.len() {
+                wet += (buf[i] as f64) * (buf[i] as f64);
+                dry += (sig.samples[i] as f64) * (sig.samples[i] as f64);
+            }
+            let diff_db = (10.0 * (wet / dry).log10()).abs();
+            assert!(
+                diff_db < 0.001,
+                "BS2B {preset:?} @ {freq} Hz mono invariance violated: {diff_db:.6} dB"
+            );
+        }
+    }
+
+    // 3. Hard-panned Left (L = sin, R = 0): exact DC separation & high-frequency isolation
+    for (preset, expected_sep_db) in [
+        (CrossfeedPreset::Default, 4.5_f64),
+        (CrossfeedPreset::Cmoy, 6.0_f64),
+        (CrossfeedPreset::Jmeier, 9.5_f64),
+    ] {
+        let mut low = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            low[i * 2] = 0.4 * (TAU * 30.0 * i as f64 / rate as f64).sin() as f32;
+        }
+        let mut xfeed = Crossfeed::new();
+        xfeed.set(Crossfeed::design(rate, preset));
+        xfeed.reset();
+        xfeed.process(&mut low, frames, 2);
+
+        let mut l_sq = 0.0_f64;
+        let mut r_sq = 0.0_f64;
+        for f in (frames / 2)..frames {
+            let l = low[f * 2] as f64;
+            let r = low[f * 2 + 1] as f64;
+            l_sq += l * l;
+            r_sq += r * r;
+        }
+        let sep_db = 10.0 * (l_sq / r_sq).log10();
+        assert!(
+            (sep_db - expected_sep_db).abs() < 0.2,
+            "BS2B {preset:?} 30 Hz L/R separation expected {expected_sep_db} dB, got {sep_db:.3} dB"
+        );
+
+        let mut high = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            high[i * 2] = 0.4 * (TAU * 10_000.0 * i as f64 / rate as f64).sin() as f32;
+        }
+        xfeed.reset();
+        xfeed.process(&mut high, frames, 2);
+        let mut hl_sq = 0.0_f64;
+        let mut hr_sq = 0.0_f64;
+        for f in (frames / 2)..frames {
+            let l = high[f * 2] as f64;
+            let r = high[f * 2 + 1] as f64;
+            hl_sq += l * l;
+            hr_sq += r * r;
+        }
+        let hi_sep_db = 10.0 * (hl_sq / hr_sq).log10();
+        assert!(
+            hi_sep_db > 20.0,
+            "BS2B {preset:?} 10 kHz high-frequency isolation must exceed 20 dB, got {hi_sep_db:.1} dB"
+        );
+    }
+
+    // 4. Live bypass transition returns to bit-exact output after 256 frames
+    let mut xfeed = Crossfeed::new();
+    xfeed.set(Crossfeed::design(rate, CrossfeedPreset::Default));
+    xfeed.reset();
+    let mut drain = vec![0.1_f32; 512];
+    xfeed.set(Crossfeed::design(rate, CrossfeedPreset::Off));
+    xfeed.process(&mut drain, 256, 2);
+    let mut check = mono.samples.clone();
+    xfeed.process(&mut check, frames, 2);
+    assert_eq!(check, mono.samples, "Live BS2B bypass must be bit-exact after ramp");
+
+    // 5. GaplessPlayer continuity with BS2B enabled matches unsplit stream
+    let first = temp_file("xfeed_gap_a.wav");
+    let second = temp_file("xfeed_gap_b.wav");
+    let whole = temp_file("xfeed_gap_ab.wav");
+    let mut a_samples = vec![0.0_f32; 600 * 2];
+    for i in 0..600 {
+        a_samples[i * 2] = 0.3;
+        a_samples[i * 2 + 1] = -0.1;
+    }
+    let mut b_samples = vec![0.0_f32; 600 * 2];
+    for i in 0..600 {
+        b_samples[i * 2] = -0.25;
+        b_samples[i * 2 + 1] = 0.2;
+    }
+    let fmt = AudioFormat {
+        sample_rate: rate,
+        channels: 2,
+        bits_per_sample: 32,
+    };
+    AudioDecoder::write_wav_file(&first, &AudioBuffer::new(fmt, a_samples.clone())).unwrap();
+    AudioDecoder::write_wav_file(&second, &AudioBuffer::new(fmt, b_samples.clone())).unwrap();
+    a_samples.extend_from_slice(&b_samples);
+    AudioDecoder::write_wav_file(&whole, &AudioBuffer::new(fmt, a_samples)).unwrap();
+
+    let queue = GaplessPlayer::new(rate);
+    let reference = AudioEngine::new(rate);
+    queue.active().load_track(&first, false).unwrap();
+    reference.load_track(&whole, false).unwrap();
+    queue.configure_crossfeed(CrossfeedPreset::Default);
+    reference.configure_crossfeed(CrossfeedPreset::Default);
+    queue.active().play();
+    reference.play();
+    assert!(queue.prepare(&second) && queue.arm());
+
+    let mut joined = vec![0.0_f32; 192 * 2];
+    let mut expected = vec![0.0_f32; 192 * 2];
+    let mut total = 0usize;
+    while total < 1200 {
+        let n = queue.render(&mut joined, 192, 2);
+        let rn = reference.render(&mut expected, 192, 2);
+        assert_eq!(n, rn);
+        assert_eq!(joined, expected, "Gapless BS2B state must match unsplit stream");
+        total += n;
+    }
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    let _ = std::fs::remove_file(&whole);
+}
+
+#[test]
+fn test_resampler_minimum_phase() {
+    let min_resampler =
+        Resampler::with_phase(ResamplerQuality::HighPrecision, ResamplerPhase::MinimumPhase);
+
+    // 1. Impulse response: ZERO pre-ringing before impulse arrival
+    let mut imp_samples = vec![0.0_f32; 1024 * 2];
+    imp_samples[500 * 2] = 1.0;
+    imp_samples[500 * 2 + 1] = 1.0;
+    let imp = AudioBuffer::new(
+        AudioFormat {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 32,
+        },
+        imp_samples,
+    );
+    let out_imp = min_resampler
+        .process(&imp, 48_000)
+        .expect("Minimum-phase impulse resample");
+    let arrival = ((500.0_f64 * 48_000.0) / 44_100.0).floor() as usize; // 544
+    let mut max_pre = 0.0_f32;
+    for f in 0..arrival {
+        max_pre = max_pre.max(out_imp.samples[f * 2].abs());
+    }
+    assert_eq!(
+        max_pre, 0.0,
+        "Minimum-phase resampler must have ZERO pre-ringing before impulse arrival (got {max_pre})"
+    );
+    let (peak_frame, peak_val) = (0..out_imp.frame_count())
+        .map(|f| (f, out_imp.samples[f * 2].abs()))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(peak_val > 0.5, "Impulse peak must be preserved (got {peak_val})");
+    assert!(
+        peak_frame >= arrival && peak_frame <= arrival + 8,
+        "Minimum-phase peak must occur immediately after arrival ({arrival}..={}, got {peak_frame})",
+        arrival + 8
+    );
+
+    // 2. Passband flatness at 1 kHz & 18 kHz (44.1 kHz -> 48 kHz)
+    for freq in [1000.0, 18_000.0] {
+        let src = make_sine_buffer(44_100, 44_100, freq, 0.5);
+        let dst = min_resampler.process(&src, 48_000).expect("MinPhase passband");
+        assert_eq!(dst.frame_count(), 48_000);
+        let mut sum_sq = 0.0_f64;
+        let mut n = 0usize;
+        for f in 8000..40_000 {
+            let s = dst.samples[f * 2] as f64;
+            sum_sq += s * s;
+            n += 1;
+        }
+        let rms = (sum_sq / n as f64).sqrt();
+        let expected = 0.5 / 2.0_f64.sqrt();
+        let err_db = 20.0 * (rms / expected).log10();
+        assert!(
+            err_db.abs() < 0.1,
+            "MinPhase {freq} Hz passband error must be < 0.1 dB, got {err_db:.4} dB"
+        );
+    }
+
+    // 3. Stopband attenuation at 28 kHz (96 kHz -> 48 kHz) > 115 dB
+    let src_28k = make_sine_buffer(96_000, 96_000, 28_000.0, 1.0);
+    let dst_28k = min_resampler
+        .process(&src_28k, 48_000)
+        .expect("MinPhase 96k->48k stopband");
+    assert_eq!(dst_28k.frame_count(), 48_000);
+    let mut peak = 0.0_f64;
+    for f in 8000..40_000 {
+        peak = peak.max((dst_28k.samples[f * 2] as f64).abs());
+    }
+    let atten_db = if peak > 0.0 { -20.0 * peak.log10() } else { 200.0 };
+    assert!(
+        atten_db > 115.0,
+        "MinPhase 28 kHz stopband attenuation must exceed 115 dB, got {atten_db:.1} dB"
+    );
+
+    // 4. Streaming AudioEngine drain in MinimumPhase mode
+    let path = temp_file("minphase_stream.wav");
+    AudioDecoder::write_wav_file(&path, &make_sine_buffer(44_100, 44_100, 1000.0, 0.2)).unwrap();
+    let e = AudioEngine::new(48_000);
+    e.set_resampler_phase(ResamplerPhase::MinimumPhase);
+    e.load_track(&path, false).expect("Load MinPhase stream");
+    e.play();
+    let mut out = vec![0.0_f32; 512];
+    let mut count = 0usize;
+    for _ in 0..1500 {
+        if e.state() != PlaybackState::Playing {
+            break;
+        }
+        let n = e.render(&mut out, 256, 0);
+        count += n;
+        if n == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(count, 48_000, "MinPhase stream must drain exact 48000 frames");
+    assert!(!e.stream_failed());
+    let _ = std::fs::remove_file(&path);
 }

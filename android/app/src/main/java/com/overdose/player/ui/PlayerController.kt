@@ -55,6 +55,9 @@ class PlayerController(private val app: Application) {
         preamp = prefs.getFloat("preamp", 0f),
         peqBands = PeqStore.loadBands(prefs),
         peqProfileName = PeqStore.loadProfileName(prefs),
+        savedPeqProfiles = PeqStore.loadSavedProfiles(prefs),
+        crossfeedPreset = CrossfeedPresetUi.fromId(prefs.getInt("crossfeed", 0)),
+        resamplerPhase = ResamplerPhaseUi.fromId(prefs.getInt("srcPhase", 0)),
         hasHqResampler = native.hasHqResampler(), hasNeonSimd = native.hasNeonSimd()
     ))
     val uiState = _uiState.asStateFlow()
@@ -64,7 +67,11 @@ class PlayerController(private val app: Application) {
     val peak = _peak.asStateFlow()
 
     init {
-        with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
+        with(uiState.value) {
+            native.configurePeq(eqEnabled, preamp, peqBands)
+            native.configureCrossfeed(crossfeedPreset.id)
+            native.setResamplerPhase(resamplerPhase.id)
+        }
         scope.launch {
             val model = withContext(Dispatchers.IO) { AiStemEngine.isModelDownloaded(app) }
             _uiState.update { it.copy(isAiModelDownloaded = model) }
@@ -144,6 +151,8 @@ class PlayerController(private val app: Application) {
         native.applyStemPreset(StemPresetUi.ORIGINAL.id)
         _positionMs.value = native.cursorFrame() * 1000 / rate
         _uiState.update { it.copy(currentTrack = track, sourceSampleRate = native.sourceSampleRate(),
+            sourceBitsPerSample = native.sourceBitsPerSample(),
+            sourceBitrateKbps = native.sourceBitrateKbps(),
             durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
             waveformPeaks = emptyList(), lyrics = LyricsState(), stemsReady = false,
             isStemModeActive = false, isSeparatingStems = false, separationStage = "",
@@ -261,7 +270,8 @@ class PlayerController(private val app: Application) {
         _positionMs.value = 0
         _uiState.update {
             it.copy(currentTrack = track, queue = if (track in queue) queue else listOf(track),
-                isLoading = true, isPlaying = false, durationMs = track.durationMs, sourceSampleRate = 0,
+                isLoading = true, isPlaying = false, durationMs = track.durationMs,
+                sourceSampleRate = 0, sourceBitsPerSample = 0, sourceBitrateKbps = 0,
                 waveformPeaks = emptyList(), isStemModeActive = false, stemsReady = false,
                 isSeparatingStems = false, separationStage = "", separationProgress = 0f,
                 activePreset = StemPresetUi.ORIGINAL, stems = defaultStems(),
@@ -286,11 +296,16 @@ class PlayerController(private val app: Application) {
                     }
                 }
                 loaded = true
-                with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
+                with(uiState.value) {
+                    native.configurePeq(eqEnabled, preamp, peqBands)
+                    native.configureCrossfeed(crossfeedPreset.id)
+                }
                 activeReadablePath = path
                 native.applyStemPreset(StemPresetUi.ORIGINAL.id)
                 val duration = native.totalFrames() * 1000 / native.outputSampleRate().coerceAtLeast(1)
                 _uiState.update { it.copy(sourceSampleRate = native.sourceSampleRate(),
+                    sourceBitsPerSample = native.sourceBitsPerSample(),
+                    sourceBitrateKbps = native.sourceBitrateKbps(),
                     durationMs = duration.takeIf { ms -> ms > 0 } ?: track.durationMs,
                     isStemModeActive = demo, stemsReady = demo) }
                 startPlayback()
@@ -327,7 +342,10 @@ class PlayerController(private val app: Application) {
                     val trackPath = activeReadablePath
                     usb.open(device) { negotiatedRate ->
                         val ok = if (trackPath != null) native.loadTrackAtRate(trackPath, negotiatedRate) else true
-                        if (ok) with(uiState.value) { native.configurePeq(eqEnabled, preamp, peqBands) }
+                        if (ok) with(uiState.value) {
+                            native.configurePeq(eqEnabled, preamp, peqBands)
+                            native.configureCrossfeed(crossfeedPreset.id)
+                        }
                         ok
                     }
                 } else {
@@ -520,6 +538,77 @@ class PlayerController(private val app: Application) {
             }
             importAutoEqText(loaded.second, loaded.first)
         }
+    }
+
+    fun saveCurrentPeqProfile(name: String) {
+        val trimmed = name.trim().take(48)
+        if (trimmed.isEmpty()) return
+        val s = uiState.value
+        val profile = PeqProfile(trimmed, s.preamp, padPeqBands(s.peqBands))
+        val updated = s.savedPeqProfiles.filterNot { it.name.equals(trimmed, ignoreCase = true) } + profile
+        PeqStore.saveSavedProfiles(prefs, updated)
+        PeqStore.save(prefs, s.eqEnabled, s.preamp, profile.bands, trimmed)
+        _uiState.update {
+            it.copy(
+                savedPeqProfiles = updated,
+                peqProfileName = trimmed,
+                statusMessage = "Профиль «$trimmed» сохранён"
+            )
+        }
+    }
+
+    fun deleteSavedPeqProfile(name: String) {
+        val s = uiState.value
+        val updated = s.savedPeqProfiles.filterNot { it.name.equals(name, ignoreCase = true) }
+        PeqStore.saveSavedProfiles(prefs, updated)
+        val nextName = if (s.peqProfileName.equals(name, ignoreCase = true)) "" else s.peqProfileName
+        PeqStore.save(prefs, s.eqEnabled, s.preamp, s.peqBands, nextName)
+        _uiState.update {
+            it.copy(
+                savedPeqProfiles = updated,
+                peqProfileName = nextName,
+                statusMessage = "Профиль «$name» удалён"
+            )
+        }
+    }
+
+    fun exportCurrentPeqText(): String {
+        val s = uiState.value
+        val name = s.peqProfileName.ifBlank { "Custom PEQ" }
+        return AutoEqParser.export(PeqProfile(name, s.preamp, s.peqBands))
+    }
+
+    fun exportCurrentPeqToUri(uri: Uri) {
+        val text = exportCurrentPeqText()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(text.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    } != null
+                }.getOrDefault(false)
+            }
+            _uiState.update {
+                it.copy(statusMessage = if (ok) "Профиль PEQ экспортирован" else "Не удалось сохранить файл")
+            }
+        }
+    }
+
+    fun setCrossfeed(preset: CrossfeedPresetUi) {
+        native.configureCrossfeed(preset.id)
+        prefs.edit().putInt("crossfeed", preset.id).apply()
+        _uiState.update { it.copy(crossfeedPreset = preset) }
+    }
+
+    fun setResamplerPhase(phase: ResamplerPhaseUi) {
+        native.setResamplerPhase(phase.id)
+        prefs.edit().putInt("srcPhase", phase.id).apply()
+        val s = uiState.value
+        val note = if (s.sourceSampleRate > 0 && s.sourceSampleRate != s.outputSampleRate) {
+            "Фаза ресэмплера применится со следующего трека"
+        } else null
+        _uiState.update { it.copy(resamplerPhase = phase, statusMessage = note ?: it.statusMessage) }
     }
 
     fun toggleExclusiveMode() {

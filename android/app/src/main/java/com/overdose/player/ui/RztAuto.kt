@@ -14,9 +14,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import com.overdose.player.audio.validType
+import com.overdose.player.audio.artistRztKey
 import com.overdose.player.audio.matchesRelease
+import com.overdose.player.audio.parseArtistPagePayload
 import com.overdose.player.audio.releaseSlug
+import com.overdose.player.audio.serializeLinkedArtistJson
+import com.overdose.player.audio.validArtistPath
+import com.overdose.player.audio.validType
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -237,6 +241,104 @@ private suspend fun lookup(ctx: Context, artist: String, title: String, track: B
             web.visit(home + (if (track) "track/" else "album/") + slug)
         }
         return web.rating(artist,title,track,year)
+    } finally {
+        web.stopLoading()
+        web.webViewClient = WebViewClient()
+        web.destroy()
+    }
+}
+
+@Composable
+internal fun AutoArtistRzt(artist: String) {
+    if (!LocalRatingsVisible.current) return
+    val enabled = automaticRatings()
+    if (!enabled || artist.isBlank() || artist in listOf("Неизвестный исполнитель", "Локальный файл")) return
+    val owner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    val key = remember(artist) { artistRztKey(artist) }
+    val prefs = remember(context) { context.getSharedPreferences("rzt", 0) }
+    val ignored = watchRatings("ignore:$key") { it.getBoolean("ignore:$key", false) }
+    if (ignored) return
+    LaunchedEffect(key, owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            delay(1400L)
+            gate.withLock {
+                val now = System.currentTimeMillis()
+                val existing = prefs.getString(key, null)
+                val lastSync = prefs.getLong("sync:$key", 0L)
+                if (prefs.getBoolean("ignore:$key", false) ||
+                    now < prefs.getLong("after:$key", 0L) ||
+                    (existing != null && now - lastSync < 7 * day) ||
+                    SystemClock.elapsedRealtime() < blockedUntil
+                ) return@withLock
+                delay((nextLookup - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                if (!prefs.getBoolean("automatic", false) || prefs.getBoolean("ignore:$key", false)) return@withLock
+                nextLookup = SystemClock.elapsedRealtime() + 5000
+                val result = try {
+                    withTimeoutOrNull(22_000) {
+                        lookupArtist(context, artist)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                ensureActive()
+                if (!prefs.getBoolean("automatic", false) || prefs.getBoolean("ignore:$key", false)) return@withLock
+                if (result != null) {
+                    prefs.edit()
+                        .putString(key, serializeLinkedArtistJson(result))
+                        .putLong("sync:$key", System.currentTimeMillis())
+                        .remove("after:$key")
+                        .apply()
+                } else {
+                    prefs.edit()
+                        .putLong("after:$key", System.currentTimeMillis() + 30 * 60_000L)
+                        .apply()
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private suspend fun lookupArtist(ctx: Context, artist: String): com.overdose.player.audio.LinkedArtistRzt? {
+    val slug = releaseSlug(artist)
+    if (slug.isBlank()) return null
+    val web = WebView(ctx)
+    try {
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            blockNetworkImage = true
+            mediaPlaybackRequiresUserGesture = true
+        }
+        web.isFocusable = false
+        val width = ctx.resources.displayMetrics.widthPixels
+        val height = ctx.resources.displayMetrics.heightPixels
+        web.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        )
+        web.layout(0, 0, width, height)
+
+        for (prefix in listOf("author/", "artist/")) {
+            val candidate = home + prefix + slug
+            web.visit(candidate)
+            val current = web.url ?: continue
+            if (!validArtistPath(Uri.parse(current))) continue
+            val heading = web.title.orEmpty()
+            if (heading.isBlank() || heading.contains("не найдена", true)) continue
+            val rawJson = web.evaluate(captureArtist)
+            val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
+            val data = parseArtistPagePayload(parsed, current, heading)
+            if (data != null && releaseSlug(data.name) == slug) {
+                return data
+            }
+        }
+        return null
     } finally {
         web.stopLoading()
         web.webViewClient = WebViewClient()

@@ -39,6 +39,26 @@ enum class StemQualityUi(val tierId: Int, val title: String, val subtitle: Strin
     AI_STUDIO(2, "AI Студия", "HTDemucs · 25%")
 }
 
+enum class CrossfeedPresetUi(val id: Int, val label: String, val note: String) {
+    OFF(0, "Выкл", "Прямое стерео"),
+    DEFAULT(1, "Стандарт", "BS2B · 700 Гц / 4.5 дБ"),
+    CMOY(2, "Chu Moy", "700 Гц / 6.0 дБ"),
+    JMEIER(3, "Jan Meier", "650 Гц / 9.5 дБ");
+
+    companion object {
+        fun fromId(id: Int): CrossfeedPresetUi = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+enum class ResamplerPhaseUi(val id: Int, val label: String, val note: String) {
+    LINEAR(0, "Линейная (Rubato VHQ)", "BlackmanHarris2 FFT · f64"),
+    MINIMUM(1, "Минимальная (FIR f64)", "Без предзвона на атаках");
+
+    companion object {
+        fun fromId(id: Int): ResamplerPhaseUi = entries.firstOrNull { it.id == id } ?: LINEAR
+    }
+}
+
 data class LyricLine(
     val timeMs: Long, // -1 for plain unsynced lyrics
     val text: String
@@ -64,6 +84,9 @@ data class PlayerUiState(
     val preamp: Float = 0f,
     val peqBands: List<PeqBand> = defaultPeqBands(),
     val peqProfileName: String = "",
+    val savedPeqProfiles: List<PeqProfile> = emptyList(),
+    val crossfeedPreset: CrossfeedPresetUi = CrossfeedPresetUi.OFF,
+    val resamplerPhase: ResamplerPhaseUi = ResamplerPhaseUi.LINEAR,
     val stemsReady: Boolean = false,
     val searchQuery: String = "",
     val selectedFormatFilter: String = "Все",
@@ -73,6 +96,8 @@ data class PlayerUiState(
     val durationMs: Long = 0L,
     val waveformPeaks: List<Float> = emptyList(),
     val sourceSampleRate: Int = 0,
+    val sourceBitsPerSample: Int = 0,
+    val sourceBitrateKbps: Int = 0,
     val outputSampleRate: Int = 48000,
     val hasHqResampler: Boolean = false,
     val hasNeonSimd: Boolean = false,
@@ -109,4 +134,41 @@ fun formatTimeMs(ms: Long): String {
     val min = totalSec / 60L
     val sec = totalSec % 60L
     return String.format(Locale.US, "%d:%02d", min, sec)
+}
+
+private val LOSSLESS_TAGS = setOf("FLAC", "WAV", "ALAC", "AIFF", "AIF")
+
+fun isHiResAudio(formatTag: String, sampleRate: Int, bitsPerSample: Int): Boolean {
+    if (formatTag.uppercase(Locale.US) !in LOSSLESS_TAGS) return false
+    return bitsPerSample >= 24 || sampleRate > 48_000
+}
+
+fun formatSampleRateKhz(sampleRate: Int): String {
+    if (sampleRate <= 0) return ""
+    val khz = sampleRate / 1000.0
+    return if (sampleRate % 1000 == 0) {
+        String.format(Locale.US, "%.0f кГц", khz)
+    } else {
+        String.format(Locale.US, "%.1f кГц", khz)
+    }
+}
+
+fun formatAudioSpec(
+    formatTag: String,
+    sampleRate: Int,
+    bitsPerSample: Int,
+    bitrateKbps: Int
+): String {
+    val parts = mutableListOf<String>()
+    if (formatTag.isNotBlank()) parts.add(formatTag.uppercase(Locale.US))
+    val rateStr = formatSampleRateKhz(sampleRate)
+    val quality = when {
+        bitsPerSample > 0 && rateStr.isNotEmpty() -> "$bitsPerSample бит / $rateStr"
+        rateStr.isNotEmpty() -> rateStr
+        bitsPerSample > 0 -> "$bitsPerSample бит"
+        else -> ""
+    }
+    if (quality.isNotEmpty()) parts.add(quality)
+    if (bitrateKbps > 0) parts.add("$bitrateKbps кбит/с")
+    return parts.joinToString(" · ")
 }

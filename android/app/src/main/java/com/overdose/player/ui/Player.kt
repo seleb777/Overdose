@@ -121,7 +121,7 @@ internal fun MiniPlayer(s: PlayerUiState, t: LocalTrack, player: PlayerControlle
 @Composable
 internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerController,
     art: ArtworkData?, motion: PlayerMotion, foreground: Boolean, fit: Boolean, toggleFit: () -> Unit,
-    collapse: () -> Unit, open: (Sheet) -> Unit) {
+    collapse: () -> Unit, open: (Sheet) -> Unit, openArtist: (String) -> Unit) {
     var preview by remember(t.key) { mutableStateOf<Float?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight && maxWidth >= 560.dp
@@ -140,11 +140,29 @@ internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerControl
                         song.title.length > 9 || wide -> 30
                         else -> 38
                     }
-                    Column(Modifier.clickable(role = Role.Button, onClickLabel = "О треке") { open(Sheet.Info) }) {
-                        Text(song.title, style = Display.copy(fontSize = size.sp, lineHeight = (size + 6).sp),
-                            color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(song.artist, Modifier.padding(top = 4.dp), color = Subtle, fontSize = 17.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Column {
+                        Text(
+                            song.title,
+                            Modifier.clickable(role = Role.Button, onClickLabel = "О треке") { open(Sheet.Info) },
+                            style = Display.copy(fontSize = size.sp, lineHeight = (size + 6).sp),
+                            color = Ink,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            song.artist,
+                            Modifier
+                                .padding(top = 4.dp)
+                                .clickable(
+                                    enabled = song.contentUri != android.net.Uri.EMPTY,
+                                    role = Role.Button,
+                                    onClickLabel = "Профиль артиста"
+                                ) { openArtist(song.albumArtist) },
+                            color = Subtle,
+                            fontSize = 17.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 if (t.contentUri != android.net.Uri.EMPTY)
@@ -161,9 +179,30 @@ internal fun PlayerScreen(s: PlayerUiState, t: LocalTrack, player: PlayerControl
                     Tool(Icons.Rounded.KeyboardArrowDown, "Свернуть", action = collapse)
                     TextButton(onClick = { open(Sheet.Signal) }, modifier = Modifier.weight(1f)
                         .semantics { contentDescription = "Аудиотракт" }) {
-                        Text(t.album.takeIf { it.isNotBlank() && it != "<unknown>" }
-                            ?: if (s.sourceSampleRate > 0) "${t.formatTag}  ·  ${rate(s.sourceSampleRate)}" else t.formatTag,
-                            color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val hiRes = isHiResAudio(t.formatTag, s.sourceSampleRate, s.sourceBitsPerSample)
+                        val spec = if (s.sourceSampleRate > 0) {
+                            formatAudioSpec(t.formatTag, s.sourceSampleRate, s.sourceBitsPerSample, 0)
+                        } else t.formatTag
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                t.album.takeIf { it.isNotBlank() && it != "<unknown>" } ?: spec,
+                                color = Ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (s.sourceSampleRate > 0 && t.album.isNotBlank() && t.album != "<unknown>") {
+                                Text(
+                                    if (hiRes) "Hi-Res · $spec" else spec,
+                                    style = Figures,
+                                    color = if (hiRes) Accent else Subtle,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else if (hiRes) {
+                                Text("Hi-Res", style = Figures, color = Accent, fontSize = 11.sp)
+                            }
+                        }
                     }
                     Tool(Icons.Rounded.GraphicEq, if (s.reactive) "Показать обложку" else "Круговая волна",
                         if (s.reactive) Accent else Ink) { player.setAppearance(s.amoled, !s.reactive, s.dynamicColor) }
@@ -362,7 +401,8 @@ private fun Transport(s: PlayerUiState, t: LocalTrack, player: PlayerController,
                 Sheet.Mixer to "Микшер", Sheet.Eq to "Звук")
             labels.forEach { (sheet, label) ->
                 if (sheet != Sheet.Lyrics || t.contentUri != android.net.Uri.EMPTY) {
-                    val active = sheet == Sheet.Mixer && s.isStemModeActive || sheet == Sheet.Eq && s.eqEnabled
+                    val active = sheet == Sheet.Mixer && s.isStemModeActive ||
+                        sheet == Sheet.Eq && (s.eqEnabled || s.crossfeedPreset != CrossfeedPresetUi.OFF)
                     TextButton(onClick = { open(sheet) }, contentPadding = PaddingValues(horizontal = if (largeText) 8.dp else 0.dp)) {
                         Text(label, color = if (active) Accent else Subtle, maxLines = 1, fontSize = if (compact) 12.sp else 14.sp)
                     }

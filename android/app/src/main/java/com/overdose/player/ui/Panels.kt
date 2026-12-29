@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,12 +50,19 @@ internal fun Settings(s: PlayerUiState, player: PlayerController, open: (Sheet) 
         SectionTitle("Звук")
         Action(
             Icons.Rounded.Equalizer,
-            "Эквалайзер",
-            if (s.eqEnabled) {
-                val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
-                if (s.peqProfileName.isNotBlank()) "PEQ • ${s.peqProfileName}"
-                else "PEQ 10 полос • $active акт."
-            } else "Обход"
+            "Звук и эквалайзер",
+            buildList {
+                if (s.eqEnabled) {
+                    val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
+                    add(
+                        if (s.peqProfileName.isNotBlank()) "PEQ · ${s.peqProfileName}"
+                        else "PEQ ($active акт.)"
+                    )
+                }
+                if (s.crossfeedPreset != CrossfeedPresetUi.OFF) {
+                    add("BS2B · ${s.crossfeedPreset.label}")
+                }
+            }.joinToString(" + ").ifEmpty { "Обход" }
         ) { open(Sheet.Eq) }
         Action(Icons.Rounded.GraphicEq, "Микшер и разделение", "DSP и HTDemucs") { open(Sheet.Mixer) }
         Action(Icons.Rounded.Speed, "Скорость", "${s.playbackSpeed}×") { open(Sheet.Speed) }
@@ -145,8 +153,17 @@ internal fun Toggle(title: String, checked: Boolean, change: (Boolean) -> Unit) 
 }
 
 @Composable
-internal fun Panels(panel: Sheet, s: PlayerUiState, player: PlayerController, selected: LocalTrack?,
-    play: (LocalTrack, List<LocalTrack>) -> Unit, show: (Sheet?) -> Unit) {
+internal fun Panels(
+    panel: Sheet,
+    s: PlayerUiState,
+    player: PlayerController,
+    selected: LocalTrack?,
+    selectedArtist: String?,
+    play: (LocalTrack, List<LocalTrack>) -> Unit,
+    menu: (LocalTrack) -> Unit,
+    openArtist: (String) -> Unit,
+    show: (Sheet?) -> Unit
+) {
     if (panel == Sheet.Queue) {
         val current = s.queue.indexOf(s.currentTrack)
         val list = rememberLazyListState(current.coerceAtLeast(0))
@@ -170,6 +187,19 @@ internal fun Panels(panel: Sheet, s: PlayerUiState, player: PlayerController, se
         Lyrics(s, player)
         return
     }
+    if (panel == Sheet.Artist) {
+        val sourceTrack = selected ?: s.currentTrack
+        val credited = sourceTrack?.let { artistNames(it.artist) }.orEmpty()
+        val initial = selectedArtist ?: credited.firstOrNull() ?: "Неизвестный исполнитель"
+        ArtistProfileSheet(
+            initialArtist = initial,
+            creditedArtists = if (credited.any { it.equals(initial, ignoreCase = true) }) credited else listOf(initial),
+            state = s,
+            play = play,
+            menu = menu
+        )
+        return
+    }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)
         .padding(bottom = 24.dp)) {
         when (panel) {
@@ -180,7 +210,7 @@ internal fun Panels(panel: Sheet, s: PlayerUiState, player: PlayerController, se
                 }
                 RatingsPanel(it)
             }
-            Sheet.Info -> TrackInfo(selected ?: s.currentTrack, s, player, show)
+            Sheet.Info -> TrackInfo(selected ?: s.currentTrack, s, player, openArtist, show)
             Sheet.Playlist -> Playlist(s, selected, player, show)
             Sheet.Mixer -> Mixer(s, player, show)
             Sheet.Speed -> Speed(s, player)
@@ -192,19 +222,37 @@ internal fun Panels(panel: Sheet, s: PlayerUiState, player: PlayerController, se
 }
 
 @Composable
-private fun TrackInfo(t: LocalTrack?, s: PlayerUiState, player: PlayerController, show: (Sheet?) -> Unit) {
+private fun TrackInfo(
+    t: LocalTrack?,
+    s: PlayerUiState,
+    player: PlayerController,
+    openArtist: (String) -> Unit,
+    show: (Sheet?) -> Unit
+) {
     if (t == null) return
     Text(t.title, style = Heading, color = Ink)
     Text(listOf(t.artist, t.album).filter { it.isNotBlank() }.joinToString(" • "), color = Subtle)
     val current = t.key == s.currentTrack?.key
     val time = if (current) s.durationMs else t.durationMs
-    Text(listOfNotNull(t.formatTag, formatTimeMs(time).takeIf { time > 0 },
-        rate(s.sourceSampleRate).takeIf { current && s.sourceSampleRate > 0 }).joinToString("  /  "),
-        Modifier.padding(vertical = 12.dp), style = Figures, color = Accent)
+    val spec = if (current && s.sourceSampleRate > 0) {
+        formatAudioSpec(t.formatTag, s.sourceSampleRate, s.sourceBitsPerSample, s.sourceBitrateKbps)
+    } else t.formatTag
+    val hiRes = current && isHiResAudio(t.formatTag, s.sourceSampleRate, s.sourceBitsPerSample)
+    Text(
+        listOfNotNull(
+            if (hiRes) "Hi-Res" else null,
+            spec.takeIf { it.isNotBlank() },
+            formatTimeMs(time).takeIf { time > 0 }
+        ).joinToString("  /  "),
+        Modifier.padding(vertical = 12.dp),
+        style = Figures,
+        color = Accent
+    )
     if (t.contentUri == android.net.Uri.EMPTY) {
         Action(Icons.Rounded.GraphicEq, "Микшер") { show(Sheet.Mixer) }
         return
     }
+    Action(Icons.Rounded.Person, "Профиль артиста", t.artist) { openArtist(t.albumArtist) }
     Action(Icons.Rounded.StarOutline, "Оценки РЗТ", "Трек и релиз") { show(Sheet.Ratings) }
     val fav = t.key in s.favorites
     Action(if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
@@ -239,21 +287,33 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
         Action(Icons.Rounded.StarOutline, "Оценки РЗТ", "Поиск и привязка") { show(Sheet.Ratings) }
     val source = s.sourceSampleRate
     val output = s.outputSampleRate
+    val fileLabel = if (source > 0) {
+        val tag = s.currentTrack?.formatTag.orEmpty()
+        val spec = formatAudioSpec(tag, source, s.sourceBitsPerSample, s.sourceBitrateKbps)
+        if (isHiResAudio(tag, source, s.sourceBitsPerSample)) "Hi-Res · $spec" else spec
+    } else "Нет сигнала"
+    val dspParts = buildList {
+        if (s.eqEnabled) {
+            val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
+            val name = s.peqProfileName.takeIf { it.isNotBlank() }?.let { "$it · " } ?: ""
+            add("PEQ f64 ($name$active пол., ${formatDb(s.preamp)})")
+        }
+        if (s.crossfeedPreset != CrossfeedPresetUi.OFF) {
+            add("BS2B ${s.crossfeedPreset.label}")
+        }
+    }
     val path = listOf(
-        "Файл" to if (source > 0) "${s.currentTrack?.formatTag} • ${rate(source)}" else "Нет сигнала",
+        "Файл" to fileLabel,
         "PCM движка" to "Symphonia • Float32 стерео",
         "Преобразование" to when {
             source == 0 -> "—"
             s.isStemModeActive -> "Микшер • ${rate(output)}"
             source == output -> "Без смены частоты"
-            s.hasHqResampler -> "Rubato VHQ (f64) → ${rate(output)}"
+            s.resamplerPhase == ResamplerPhaseUi.MINIMUM -> "Минимально-фазовый FIR (f64) → ${rate(output)}"
+            s.hasHqResampler -> "Rubato VHQ (f64, лин. фаза) → ${rate(output)}"
             else -> "Интерполяция → ${rate(output)}"
         },
-        "Эквалайзер" to if (s.eqEnabled) {
-            val active = s.peqBands.count { it.enabled && abs(it.gainDb) >= 1e-4f }
-            val name = s.peqProfileName.takeIf { it.isNotBlank() }?.let { "$it • " } ?: ""
-            "PEQ f64 • $name$active пол. • ${formatDb(s.preamp)}"
-        } else "Обход",
+        "Обработка" to dspParts.joinToString(" + ").ifEmpty { "Обход" },
         "Выход" to if (s.isPlaying) "${s.outputDeviceName} • ${rate(output)}" else s.outputDeviceName
     )
     path.forEachIndexed { index, (title, value) ->
@@ -266,6 +326,27 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
         }
     }
     Spacer(Modifier.height(16.dp))
+    Text("Фаза ресэмплера", color = Ink, fontSize = 14.sp)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ResamplerPhaseUi.entries.forEach { phase ->
+            val selected = s.resamplerPhase == phase
+            val shape = RoundedCornerShape(8.dp)
+            Column(
+                Modifier
+                    .weight(1f)
+                    .background(if (selected) Graphite else Color.Transparent, shape)
+                    .border(1.dp, if (selected) Accent else Muted.copy(alpha = 0.4f), shape)
+                    .clickable { player.setResamplerPhase(phase) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(phase.label, color = if (selected) Accent else Ink, fontSize = 12.sp, maxLines = 1)
+                Text(phase.note, color = Subtle, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
     Toggle("Эксклюзивный USB-ЦАП", s.exclusiveMode) { player.toggleExclusiveMode() }
     if (s.exclusiveMode) {
         Text("Только прямой USB. Системная громкость может не действовать. Перед запуском убавьте звук на ЦАП.",
@@ -284,13 +365,22 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
 private fun Equalizer(s: PlayerUiState, player: PlayerController) {
     var selectedBand by rememberSaveable { mutableIntStateOf(0) }
     var showPasteDialog by rememberSaveable { mutableStateOf(false) }
+    var showSaveDialog by rememberSaveable { mutableStateOf(false) }
+    var showExportDialog by rememberSaveable { mutableStateOf(false) }
     var pasteText by rememberSaveable { mutableStateOf("") }
+    var saveName by rememberSaveable { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
 
     val pickAutoEqFile = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) player.importAutoEqUri(uri)
+    }
+
+    val createAutoEqFile = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) player.exportCurrentPeqToUri(uri)
     }
 
     val bands = s.peqBands
@@ -351,6 +441,73 @@ private fun Equalizer(s: PlayerUiState, player: PlayerController) {
         )
     }
 
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("Сохранить профиль PEQ") },
+            text = {
+                OutlinedTextField(
+                    value = saveName,
+                    onValueChange = { saveName = it.take(48) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Наушники или название") },
+                    placeholder = { Text("Например: HD 650 / OnePlus Buds") }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        player.saveCurrentPeqProfile(saveName)
+                        showSaveDialog = false
+                    },
+                    enabled = saveName.isNotBlank()
+                ) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
+    if (showExportDialog) {
+        val exported = remember(s.peqBands, s.preamp, s.peqProfileName) {
+            player.exportCurrentPeqText()
+        }
+        AlertDialog(
+            onDismissRequest = { showExportDialog = false },
+            title = { Text("Экспорт ParametricEQ.txt") },
+            text = {
+                Text(
+                    exported,
+                    Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                    style = Figures,
+                    color = Subtle,
+                    fontSize = 12.sp
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(exported))
+                        showExportDialog = false
+                    }) { Text("Копировать") }
+                    Button(onClick = {
+                        val fileName = (s.peqProfileName.ifBlank { "Overdose_PEQ" })
+                            .replace(Regex("[^A-Za-zА-Яа-я0-9_ -]"), "")
+                            .trim()
+                            .ifBlank { "Overdose_PEQ" } + ".txt"
+                        showExportDialog = false
+                        createAutoEqFile.launch(fileName)
+                    }) { Text("В файл .txt") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportDialog = false }) { Text("Закрыть") }
+            }
+        )
+    }
+
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Параметрический EQ", style = Heading, color = Ink)
@@ -398,7 +555,7 @@ private fun Equalizer(s: PlayerUiState, player: PlayerController) {
         }
     }
 
-    // AutoEQ import + built-in presets
+    // AutoEQ import / save / export + built-in presets
     Row(
         Modifier.fillMaxWidth().padding(top = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -406,20 +563,72 @@ private fun Equalizer(s: PlayerUiState, player: PlayerController) {
         OutlinedButton(
             onClick = { pickAutoEqFile.launch(arrayOf("text/plain", "*/*")) },
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Icon(Icons.Rounded.FileOpen, null, Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("AutoEQ .txt", fontSize = 13.sp, maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Text("AutoEQ .txt", fontSize = 12.sp, maxLines = 1)
         }
         OutlinedButton(
             onClick = { showPasteDialog = true },
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Icon(Icons.Rounded.ContentPaste, null, Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Вставить AutoEQ", fontSize = 13.sp, maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Text("Вставить", fontSize = 12.sp, maxLines = 1)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(
+            onClick = {
+                saveName = s.peqProfileName
+                showSaveDialog = true
+            },
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Rounded.BookmarkAdd, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(5.dp))
+            Text("Сохранить профиль", fontSize = 12.sp, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = { showExportDialog = true },
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Rounded.IosShare, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(5.dp))
+            Text("Экспорт .txt", fontSize = 12.sp, maxLines = 1)
+        }
+    }
+
+    if (s.savedPeqProfiles.isNotEmpty()) {
+        Text("Мои наушники", Modifier.padding(top = 10.dp), color = Subtle, fontSize = 12.sp)
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            s.savedPeqProfiles.forEach { profile ->
+                val active = s.eqEnabled && s.peqProfileName.equals(profile.name, ignoreCase = true)
+                InputChip(
+                    selected = active,
+                    onClick = { player.applyPeqProfile(profile) },
+                    label = { Text(profile.name, fontSize = 13.sp, maxLines = 1) },
+                    trailingIcon = {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Удалить ${profile.name}",
+                            modifier = Modifier.size(16.dp).clickable {
+                                player.deleteSavedPeqProfile(profile.name)
+                            }
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -579,6 +788,30 @@ private fun Equalizer(s: PlayerUiState, player: PlayerController) {
             player.setPeq(false, 0f, defaultPeqBands(), "")
         }) { Text("Сбросить всё и отключить") }
     }
+
+    HorizontalDivider(color = Raised, modifier = Modifier.padding(vertical = 10.dp))
+
+    // BS2B Headphone Crossfeed
+    Text("Кроссфид наушников (BS2B)", style = Heading, color = Ink, fontSize = 16.sp)
+    Text(
+        "Смягчает жёсткое панорамирование в наушниках по модели Bauer (f64), не меняя моно-сцену и динамический диапазон.",
+        Modifier.padding(top = 2.dp, bottom = 8.dp),
+        color = Subtle,
+        fontSize = 12.sp
+    )
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        CrossfeedPresetUi.entries.forEach { preset ->
+            FilterChip(
+                selected = s.crossfeedPreset == preset,
+                onClick = { player.setCrossfeed(preset) },
+                label = { Text(preset.label, fontSize = 13.sp) }
+            )
+        }
+    }
+    Text(s.crossfeedPreset.note, style = Figures, color = Accent, fontSize = 12.sp)
 }
 
 @Composable

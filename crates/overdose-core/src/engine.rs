@@ -1,6 +1,7 @@
+use crate::crossfeed::{Crossfeed, CrossfeedPreset, CrossfeedSettings};
 use crate::decoder::{AudioDecoder, SymphoniaStream};
 use crate::equalizer::{EqGains, Equalizer, PeqBand};
-use crate::resampler::{Resampler, ResamplerQuality, StreamingResampler};
+use crate::resampler::{Resampler, ResamplerPhase, ResamplerQuality, StreamingResampler};
 use crate::stem_mixer::StemMixer;
 use crate::stem_separator::{
     ProgressCallback, StemPack, StemSeparationConfig, StemSeparator,
@@ -152,6 +153,7 @@ struct EngineData {
     work_cursor: f64,
 
     equalizer: Equalizer,
+    crossfeed: Crossfeed,
 
     cursor_frame_frac: f64,
 
@@ -176,6 +178,7 @@ impl EngineData {
             work_valid_frames: 0,
             work_cursor: 0.0,
             equalizer: Equalizer::new(),
+            crossfeed: Crossfeed::new(),
             cursor_frame_frac: 0.0,
             grain_phase: 0.0,
             grain_a_start: 0.0,
@@ -198,6 +201,9 @@ struct SharedState {
     output_sample_rate: AtomicU32,
     output_channels: AtomicU16,
     source_sample_rate: AtomicU32,
+    source_bits_per_sample: AtomicU16,
+    source_bitrate_kbps: AtomicU32,
+    resampler_phase: AtomicU8,
 
     data: Mutex<EngineData>,
 
@@ -236,6 +242,9 @@ impl SharedState {
             output_sample_rate: AtomicU32::new(rate),
             output_channels: AtomicU16::new(2),
             source_sample_rate: AtomicU32::new(0),
+            source_bits_per_sample: AtomicU16::new(0),
+            source_bitrate_kbps: AtomicU32::new(0),
+            resampler_phase: AtomicU8::new(ResamplerPhase::LinearPhase as u8),
             data: Mutex::new(EngineData::new()),
             feeder_mutex: Mutex::new(()),
             feeder_cv: Condvar::new(),
@@ -323,6 +332,29 @@ impl AudioEngine {
     #[inline]
     pub fn source_sample_rate(&self) -> u32 {
         self.shared.source_sample_rate.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn source_bits_per_sample(&self) -> u16 {
+        self.shared.source_bits_per_sample.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn source_bitrate_kbps(&self) -> u32 {
+        self.shared.source_bitrate_kbps.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn resampler_phase(&self) -> ResamplerPhase {
+        ResamplerPhase::from_i32(self.shared.resampler_phase.load(Ordering::Acquire) as i32)
+            .unwrap_or(ResamplerPhase::LinearPhase)
+    }
+
+    #[inline]
+    pub fn set_resampler_phase(&self, phase: ResamplerPhase) {
+        self.shared
+            .resampler_phase
+            .store(phase as u8, Ordering::Release);
     }
 
     #[inline]
@@ -418,20 +450,27 @@ impl AudioEngine {
         data.equalizer.set(settings);
     }
 
-    pub(crate) fn snapshot_handoff(&self) -> Option<(Equalizer, f32)> {
+    pub(crate) fn set_crossfeed_settings(&self, settings: CrossfeedSettings) {
+        let mut data = self.shared.data.lock().unwrap();
+        data.crossfeed.set(settings);
+    }
+
+    pub(crate) fn snapshot_handoff(&self) -> Option<(Equalizer, Crossfeed, f32)> {
         let data = self.shared.data.try_lock().ok()?;
-        Some((data.equalizer.clone(), data.fade_gain))
+        Some((data.equalizer.clone(), data.crossfeed.clone(), data.fade_gain))
     }
 
     pub(crate) fn apply_handoff(
         &self,
         equalizer: Equalizer,
+        crossfeed: Crossfeed,
         fade_gain: f32,
         speed: f32,
         preserve_pitch: bool,
     ) {
         if let Ok(mut data) = self.shared.data.try_lock() {
             data.equalizer = equalizer;
+            data.crossfeed = crossfeed;
             data.fade_gain = fade_gain;
         }
         self.set_playback_speed(speed);
@@ -444,6 +483,8 @@ impl AudioEngine {
         let probe = SymphoniaStream::open(file_path, 2)?;
         let native_rate = probe.sample_rate();
         let channels = probe.output_channels();
+        let src_bits = probe.bits_per_sample();
+        let src_bitrate = probe.bitrate_kbps();
         let src_length_frames = probe.total_frames();
         drop(probe);
 
@@ -482,6 +523,12 @@ impl AudioEngine {
                 .source_sample_rate
                 .store(native_rate, Ordering::Release);
             self.shared
+                .source_bits_per_sample
+                .store(src_bits, Ordering::Release);
+            self.shared
+                .source_bitrate_kbps
+                .store(src_bitrate, Ordering::Release);
+            self.shared
                 .output_channels
                 .store(channels, Ordering::Release);
             self.shared
@@ -517,11 +564,19 @@ impl AudioEngine {
         let shared_clone = Arc::clone(&self.shared);
         let path_owned = file_path.to_path_buf();
         let ring_clone = Arc::clone(&ring);
+        let phase = self.resampler_phase();
 
         let handle = thread::Builder::new()
             .name("overdose-stream".to_owned())
             .spawn(move || {
-                stream_thread_main(shared_clone, ring_clone, path_owned, target_rate, channels);
+                stream_thread_main(
+                    shared_clone,
+                    ring_clone,
+                    path_owned,
+                    target_rate,
+                    channels,
+                    phase,
+                );
             })
             .map_err(|e| Error::new(format!("Failed to spawn stream thread: {e}")))?;
 
@@ -557,8 +612,10 @@ impl AudioEngine {
 
         sanitize_pcm(&mut buffer.samples);
         let native_rate = buffer.format.sample_rate;
+        let native_bits = buffer.format.bits_per_sample;
         let target_rate = self.output_sample_rate();
-        let resampled = self.resampler.process(&buffer, target_rate)?;
+        let resampler = Resampler::with_phase(self.resampler.quality(), self.resampler_phase());
+        let resampled = resampler.process(&buffer, target_rate)?;
 
         self.stop_stream_thread();
         let mut data = self.shared.data.lock().unwrap();
@@ -566,6 +623,12 @@ impl AudioEngine {
         self.shared
             .source_sample_rate
             .store(native_rate, Ordering::Release);
+        self.shared
+            .source_bits_per_sample
+            .store(native_bits, Ordering::Release);
+        self.shared
+            .source_bitrate_kbps
+            .store(0, Ordering::Release);
         self.shared
             .output_channels
             .store(resampled.format.channels, Ordering::Release);
@@ -910,6 +973,11 @@ impl AudioEngine {
         self.set_eq_settings(settings);
     }
 
+    pub fn configure_crossfeed(&self, preset: CrossfeedPreset) {
+        let settings = Crossfeed::design(self.output_sample_rate(), preset);
+        self.set_crossfeed_settings(settings);
+    }
+
     pub fn stop(&self) {
         let _lock = self.shared.data.lock().unwrap();
         self.shared
@@ -1072,6 +1140,7 @@ impl AudioEngine {
 
         if data.fade_gain == 0.0 {
             data.equalizer.reset();
+            data.crossfeed.reset();
         }
 
         let speed = self.playback_speed();
@@ -1269,7 +1338,7 @@ impl AudioEngine {
                 .store(clamped_cursor, Ordering::Release);
 
             return finish_render(
-                &mut data.equalizer,
+                &mut data,
                 &self.shared.peak_bits,
                 out_interleaved,
                 rendered_frames,
@@ -1461,7 +1530,7 @@ impl AudioEngine {
         );
 
         finish_render(
-            &mut data.equalizer,
+            &mut data,
             &self.shared.peak_bits,
             out_interleaved,
             rendered_frames,
@@ -1471,13 +1540,14 @@ impl AudioEngine {
 }
 
 fn finish_render(
-    equalizer: &mut Equalizer,
+    data: &mut EngineData,
     peak_bits: &AtomicU32,
     out_interleaved: &mut [f32],
     frames: usize,
     channels: usize,
 ) -> usize {
-    equalizer.process(out_interleaved, frames, channels);
+    data.equalizer.process(out_interleaved, frames, channels);
+    data.crossfeed.process(out_interleaved, frames, channels);
     let mut peak = 0.0_f32;
     for x in &mut out_interleaved[..frames * channels] {
         if !x.is_finite() {
@@ -1711,6 +1781,7 @@ fn stream_thread_main(
     path: PathBuf,
     target_rate: u32,
     channels: u16,
+    phase: ResamplerPhase,
 ) {
     let mut decoder = match SymphoniaStream::open(&path, channels) {
         Ok(d) => d,
@@ -1730,7 +1801,7 @@ fn stream_thread_main(
 
     let need_resample = src_rate != target_rate && src_rate > 0;
     let mut src = if need_resample {
-        match StreamingResampler::new(src_rate, target_rate, channels as usize) {
+        match StreamingResampler::new_with_phase(src_rate, target_rate, channels as usize, phase) {
             Ok(r) => Some(r),
             Err(_) => {
                 shared.stream_failed.store(true, Ordering::Release);

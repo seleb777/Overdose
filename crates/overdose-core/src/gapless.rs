@@ -1,5 +1,7 @@
+use crate::crossfeed::{Crossfeed, CrossfeedPreset};
 use crate::engine::AudioEngine;
 use crate::equalizer::{EqGains, Equalizer, PeqBand};
+use crate::resampler::ResamplerPhase;
 use crate::types::PlaybackState;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -151,6 +153,18 @@ impl GaplessPlayer {
         self.active().set_eq_settings(settings);
     }
 
+    pub fn configure_crossfeed(&self, preset: CrossfeedPreset) {
+        let settings = Crossfeed::design(self.active().output_sample_rate(), preset);
+        let _gate = self.gate.lock().unwrap();
+        self.active().set_crossfeed_settings(settings);
+    }
+
+    pub fn set_resampler_phase(&self, phase: ResamplerPhase) {
+        let _gate = self.gate.lock().unwrap();
+        self.decks[0].set_resampler_phase(phase);
+        self.decks[1].set_resampler_phase(phase);
+    }
+
     pub fn render(&self, pcm: &mut [f32], frames: usize, channels: usize) -> usize {
         if channels == 0 || frames == 0 || pcm.len() < frames * channels {
             return 0;
@@ -178,9 +192,15 @@ impl GaplessPlayer {
             return n;
         }
 
-        // Keep filter delay lines, tempo, and gain continuous across the boundary.
-        if let Some((eq, fade_gain)) = old.snapshot_handoff() {
-            next.apply_handoff(eq, fade_gain, old.playback_speed(), old.preserve_pitch());
+        // Keep filter delay lines, crossfeed, tempo, and gain continuous across the boundary.
+        if let Some((eq, xfeed, fade_gain)) = old.snapshot_handoff() {
+            next.apply_handoff(
+                eq,
+                xfeed,
+                fade_gain,
+                old.playback_speed(),
+                old.preserve_pitch(),
+            );
         }
         let rest = next.render(&mut pcm[n * channels..], frames - n, channels);
         self.index.store(next_idx, Ordering::Release);

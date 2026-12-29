@@ -46,6 +46,14 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
         nativeConfigurePeq(handle, enabled, preamp, kinds, freqs, gains, qs, mask)
     }
 
+    fun configureCrossfeed(presetId: Int) {
+        if (handle != 0L) nativeConfigureCrossfeed(handle, presetId)
+    }
+
+    fun setResamplerPhase(phaseId: Int) {
+        if (handle != 0L) nativeSetResamplerPhase(handle, phaseId)
+    }
+
     private external fun nativePeak(handle: Long): Float
     private external fun nativeFailed(handle: Long): Boolean
     private external fun nativeRunning(handle: Long): Boolean
@@ -59,6 +67,8 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
         qs: FloatArray,
         enabledMask: Int
     )
+    private external fun nativeConfigureCrossfeed(handle: Long, presetId: Int)
+    private external fun nativeSetResamplerPhase(handle: Long, phaseId: Int)
 
     fun startOutput(exclusive: Boolean): Boolean =
         if (handle != 0L) nativeStartOutput(handle, exclusive) else false
@@ -154,6 +164,12 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
     fun sourceSampleRate(): Int =
         if (handle != 0L) nativeGetSourceSampleRate(handle) else 0
 
+    fun sourceBitsPerSample(): Int =
+        if (handle != 0L) nativeGetSourceBitsPerSample(handle) else 0
+
+    fun sourceBitrateKbps(): Int =
+        if (handle != 0L) nativeGetSourceBitrateKbps(handle) else 0
+
     fun outputSampleRate(): Int =
         if (handle != 0L) nativeGetOutputSampleRate(handle) else 48000
 
@@ -220,6 +236,8 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
     private external fun nativeGetCursorFrame(handle: Long): Long
     private external fun nativeGetTotalFrames(handle: Long): Long
     private external fun nativeGetSourceSampleRate(handle: Long): Int
+    private external fun nativeGetSourceBitsPerSample(handle: Long): Int
+    private external fun nativeGetSourceBitrateKbps(handle: Long): Int
     private external fun nativeGetOutputSampleRate(handle: Long): Int
     private external fun nativeIsPlaying(handle: Long): Boolean
     private external fun nativeIsStemModeActive(handle: Long): Boolean

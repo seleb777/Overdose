@@ -13,4 +13,5 @@ symphonia = { workspace = true }
 symphonia-opus = { workspace = true }
 rubato = { workspace = true }
 realfft = { workspace = true }
+rustfft = { workspace = true }
 cpal = { workspace = true, optional = true }

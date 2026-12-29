@@ -5,7 +5,11 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use symphonia::core::audio::sample::Sample;
-use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_OPUS, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
+    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE,
+    CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8,
+};
 use symphonia::core::codecs::audio::{AudioDecoder as SymphoniaAudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
@@ -44,6 +48,8 @@ pub struct SymphoniaStream {
     sample_rate: u32,
     native_channels: u16,
     output_channels: u16,
+    bits_per_sample: u16,
+    bitrate_kbps: u32,
     total_frames: u64,
     start_ts: i64,
     time_base: Option<TimeBase>,
@@ -63,6 +69,7 @@ impl SymphoniaStream {
     pub fn open(path: &Path, requested_channels: u16) -> Result<Self> {
         let file = File::open(path)
             .map_err(|e| Error::new(format!("Failed to open audio file '{}': {e}", path.display())))?;
+        let file_size_bytes = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
         let mut hint = Hint::new();
@@ -133,6 +140,23 @@ impl SymphoniaStream {
             .or(audio_params.channels.as_ref())
             .map(|c| c.count() as u16)
             .unwrap_or(0);
+        let bits_per_sample = resolved_params
+            .bits_per_sample
+            .or(audio_params.bits_per_sample)
+            .or(resolved_params.bits_per_coded_sample)
+            .or(audio_params.bits_per_coded_sample)
+            .map(|b| b as u16)
+            .unwrap_or_else(|| match audio_params.codec {
+                CODEC_ID_PCM_U8 => 8,
+                CODEC_ID_PCM_S16LE | CODEC_ID_PCM_S16BE => 16,
+                CODEC_ID_PCM_S24LE | CODEC_ID_PCM_S24BE => 24,
+                CODEC_ID_PCM_S32LE
+                | CODEC_ID_PCM_S32BE
+                | CODEC_ID_PCM_F32LE
+                | CODEC_ID_PCM_F32BE => 32,
+                CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE => 64,
+                _ => 0,
+            });
 
         if sample_rate == 0 || native_channels == 0 {
             return Err(Error::new(format!(
@@ -170,6 +194,13 @@ impl SymphoniaStream {
             0
         };
         let total_frames = raw_total_frames.saturating_sub(opus_delay);
+        let bitrate_kbps = if file_size_bytes > 0 && total_frames > 0 && sample_rate > 0 {
+            ((file_size_bytes as f64 * 8.0 * sample_rate as f64) / (total_frames as f64 * 1000.0))
+                .round()
+                .clamp(0.0, 99_999.0) as u32
+        } else {
+            0
+        };
 
         Ok(Self {
             format,
@@ -178,6 +209,8 @@ impl SymphoniaStream {
             sample_rate,
             native_channels,
             output_channels,
+            bits_per_sample,
+            bitrate_kbps,
             total_frames,
             start_ts,
             time_base,
@@ -204,6 +237,16 @@ impl SymphoniaStream {
     #[inline]
     pub fn output_channels(&self) -> u16 {
         self.output_channels
+    }
+
+    #[inline]
+    pub fn bits_per_sample(&self) -> u16 {
+        self.bits_per_sample
+    }
+
+    #[inline]
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
     }
 
     #[inline]

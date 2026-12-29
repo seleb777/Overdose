@@ -548,6 +548,7 @@ dependencies = [
  "cpal",
  "realfft",
  "rubato",
+ "rustfft",
  "symphonia",
  "symphonia-opus",
 ]

@@ -351,33 +351,86 @@ object AutoEqParser {
             bands = bands
         )
     }
+
+    fun export(profile: PeqProfile): String {
+        val sb = StringBuilder()
+        if (profile.name.isNotBlank()) {
+            sb.append("# Overdose PEQ: ").append(profile.name.trim()).append('\n')
+        }
+        sb.append(String.format(Locale.US, "Preamp: %.1f dB\n", profile.preampDb.coerceIn(-18f, 0f)))
+        profile.bands.take(PEQ_BAND_COUNT).forEachIndexed { idx, band ->
+            val state = if (band.enabled) "ON" else "OFF"
+            val typeCode = when (band.kind) {
+                PeqFilterKind.PEAKING -> "PK"
+                PeqFilterKind.LOW_SHELF -> "LSC"
+                PeqFilterKind.HIGH_SHELF -> "HSC"
+            }
+            val freqStr = if (band.freqHz >= 100f || band.freqHz % 1f == 0f) {
+                String.format(Locale.US, "%.0f", band.freqHz)
+            } else {
+                String.format(Locale.US, "%.1f", band.freqHz)
+            }
+            sb.append(
+                String.format(
+                    Locale.US,
+                    "Filter %d: %s %s Fc %s Hz Gain %.1f dB Q %.2f\n",
+                    idx + 1,
+                    state,
+                    typeCode,
+                    freqStr,
+                    band.gainDb,
+                    band.q
+                )
+            )
+        }
+        return sb.toString().trimEnd()
+    }
 }
 
 object PeqStore {
     private const val KEY_PEQ_V2 = "peq_v2"
     private const val KEY_PEQ_NAME = "peq_name"
+    private const val KEY_SAVED_PROFILES = "peq_saved_profiles"
     private val LEGACY_FREQS = floatArrayOf(60f, 250f, 1000f, 4000f, 12000f)
+
+    private fun bandsToJson(bands: List<PeqBand>): JSONArray {
+        val arr = JSONArray()
+        for (b in bands.take(PEQ_BAND_COUNT)) {
+            arr.put(
+                JSONObject()
+                    .put("k", b.kind.id)
+                    .put("f", b.freqHz.toDouble())
+                    .put("g", b.gainDb.toDouble())
+                    .put("q", b.q.toDouble())
+                    .put("e", b.enabled)
+            )
+        }
+        return arr
+    }
+
+    private fun jsonToBands(arr: JSONArray): List<PeqBand> {
+        val list = mutableListOf<PeqBand>()
+        for (i in 0 until arr.length().coerceAtMost(PEQ_BAND_COUNT)) {
+            val obj = arr.getJSONObject(i)
+            list.add(
+                PeqBand(
+                    kind = PeqFilterKind.fromId(obj.optInt("k", 0)),
+                    freqHz = obj.optDouble("f", DEFAULT_PEQ_FREQS[i].toDouble()).toFloat()
+                        .coerceIn(20f, 20000f),
+                    gainDb = obj.optDouble("g", 0.0).toFloat().coerceIn(-15f, 15f),
+                    q = obj.optDouble("q", 1.41).toFloat().coerceIn(0.1f, 20f),
+                    enabled = obj.optBoolean("e", true)
+                )
+            )
+        }
+        return if (list.isNotEmpty()) padPeqBands(list) else defaultPeqBands()
+    }
 
     fun loadBands(prefs: SharedPreferences): List<PeqBand> {
         val raw = prefs.getString(KEY_PEQ_V2, null)
         if (!raw.isNullOrBlank()) {
             runCatching {
-                val arr = JSONArray(raw)
-                val list = mutableListOf<PeqBand>()
-                for (i in 0 until arr.length().coerceAtMost(PEQ_BAND_COUNT)) {
-                    val obj = arr.getJSONObject(i)
-                    list.add(
-                        PeqBand(
-                            kind = PeqFilterKind.fromId(obj.optInt("k", 0)),
-                            freqHz = obj.optDouble("f", DEFAULT_PEQ_FREQS[i].toDouble()).toFloat()
-                                .coerceIn(20f, 20000f),
-                            gainDb = obj.optDouble("g", 0.0).toFloat().coerceIn(-15f, 15f),
-                            q = obj.optDouble("q", 1.41).toFloat().coerceIn(0.1f, 20f),
-                            enabled = obj.optBoolean("e", true)
-                        )
-                    )
-                }
-                if (list.isNotEmpty()) return padPeqBands(list)
+                return jsonToBands(JSONArray(raw))
             }
         }
 
@@ -402,22 +455,41 @@ object PeqStore {
         bands: List<PeqBand>,
         profileName: String
     ) {
-        val arr = JSONArray()
-        for (b in bands.take(PEQ_BAND_COUNT)) {
-            arr.put(
-                JSONObject()
-                    .put("k", b.kind.id)
-                    .put("f", b.freqHz.toDouble())
-                    .put("g", b.gainDb.toDouble())
-                    .put("q", b.q.toDouble())
-                    .put("e", b.enabled)
-            )
-        }
         prefs.edit()
             .putBoolean("eq", enabled)
             .putFloat("preamp", preamp)
-            .putString(KEY_PEQ_V2, arr.toString())
+            .putString(KEY_PEQ_V2, bandsToJson(bands).toString())
             .putString(KEY_PEQ_NAME, profileName)
             .apply()
+    }
+
+    fun loadSavedProfiles(prefs: SharedPreferences): List<PeqProfile> {
+        val raw = prefs.getString(KEY_SAVED_PROFILES, null) ?: return emptyList()
+        return runCatching {
+            val root = JSONArray(raw)
+            val result = mutableListOf<PeqProfile>()
+            for (i in 0 until root.length()) {
+                val obj = root.getJSONObject(i)
+                val name = obj.optString("name").trim()
+                if (name.isEmpty()) continue
+                val preamp = obj.optDouble("preamp", 0.0).toFloat().coerceIn(-18f, 0f)
+                val bandsArr = obj.optJSONArray("bands") ?: continue
+                result.add(PeqProfile(name, preamp, jsonToBands(bandsArr)))
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSavedProfiles(prefs: SharedPreferences, profiles: List<PeqProfile>) {
+        val root = JSONArray()
+        for (p in profiles) {
+            root.put(
+                JSONObject()
+                    .put("name", p.name)
+                    .put("preamp", p.preampDb.toDouble())
+                    .put("bands", bandsToJson(p.bands))
+            )
+        }
+        prefs.edit().putString(KEY_SAVED_PROFILES, root.toString()).apply()
     }
 }

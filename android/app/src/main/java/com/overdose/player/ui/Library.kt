@@ -56,7 +56,7 @@ private fun browse(state: PlayerUiState, section: Section, search: Boolean): Res
     return when (section) {
         Section.Songs -> Results(tracks)
         Section.Favorites -> Results(tracks.filter { it.key in state.favorites })
-        Section.Artists -> Results(groups = tracks.groupBy { it.artist }.toSortedMap())
+        Section.Artists -> Results(groups = groupTracksByArtist(tracks))
         Section.Albums -> Results(groups = tracks.groupBy {
             it.album.ifBlank { "Без альбома" } + "\n" + it.artist
         }.toSortedMap())
@@ -77,6 +77,7 @@ internal fun Library(
     val search = page == Page.Search
     var section by rememberSaveable(page) { mutableStateOf(Section.Songs) }
     var group by rememberSaveable(page) { mutableStateOf<String?>(null) }
+    var artistAlbumFilter by rememberSaveable(page, group) { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf(false) }
     val results by produceState<Results?>(null, state.tracks, state.playlists, state.favorites,
         section, state.searchQuery, state.selectedFormatFilter) {
@@ -85,10 +86,21 @@ internal fun Library(
         value = withContext(Dispatchers.Default) { browse(state, section, search) }
     }
     val data = if (!search && section == Section.Songs) Results(state.tracks) else results ?: Results()
-    val rows = group?.let { data.groups[it].orEmpty() } ?: data.rows
+    val groupRows = group?.let { data.groups[it].orEmpty() } ?: data.rows
+    val rows = remember(groupRows, section, group, artistAlbumFilter) {
+        val filter = artistAlbumFilter
+        if (section == Section.Artists && group != null && filter != null) {
+            groupRows.filter { it.album == filter }
+        } else groupRows
+    }
+    val artistLocalAlbums = remember(groupRows, section, group) {
+        if (section == Section.Artists && group != null) artistAlbums(groupRows) else emptyList()
+    }
     val grid = key(section, group, state.searchQuery, state.selectedFormatFilter) { rememberLazyGridState() }
     val entries = remember(data.groups) { data.groups.entries.toList() }
-    BackHandler(group != null) { group = null }
+    BackHandler(group != null) {
+        if (artistAlbumFilter != null) artistAlbumFilter = null else group = null
+    }
     if (deleting) {
         AlertDialog(onDismissRequest = { deleting = false },
             title = { Text("Удалить плейлист?") }, text = { Text("Аудиофайлы останутся на устройстве.") },
@@ -150,6 +162,48 @@ internal fun Library(
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     AutoRating(album.albumArtist, album.album, false, album.year)
                     RztCard(album.albumArtist, album.album)
+                }
+            }
+            if (group != null && section == Section.Artists) {
+                val activeArtist = group!!
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                        AutoArtistRzt(activeArtist)
+                        ArtistHeroHeader(
+                            artist = activeArtist,
+                            tracks = groupRows,
+                            albumCount = artistLocalAlbums.size,
+                            onPlayAll = { rows.firstOrNull()?.let { play(it, rows) } },
+                            onShuffleAll = {
+                                val shuffled = rows.shuffled()
+                                shuffled.firstOrNull()?.let { play(it, shuffled) }
+                            }
+                        )
+                        RztArtistCard(
+                            artist = activeArtist,
+                            tracks = groupRows,
+                            onOpenBestRelease = { title, isTrack ->
+                                if (!isTrack) {
+                                    artistAlbumFilter = title
+                                } else {
+                                    groupRows.firstOrNull { it.title == title }?.let { play(it, groupRows) }
+                                }
+                            }
+                        )
+                        if (artistLocalAlbums.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            ArtistAlbumsShelf(
+                                albums = artistLocalAlbums,
+                                selectedAlbum = artistAlbumFilter,
+                                onSelectAlbum = { artistAlbumFilter = it }
+                            )
+                        }
+                        if (artistAlbumFilter != null) {
+                            rows.firstOrNull()?.takeIf { it.hasAlbum }?.let { albumTrack ->
+                                RztCard(albumTrack.albumArtist, albumTrack.album)
+                            }
+                        }
+                    }
                 }
             }
             if (group == null && data.groups.isNotEmpty()) {

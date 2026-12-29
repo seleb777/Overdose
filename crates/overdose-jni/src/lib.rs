@@ -8,8 +8,9 @@ use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, J
 use jni::JNIEnv;
 use overdose_core::usb_pcm::UsbPcmFormat;
 use overdose_core::{
-    AudioBuffer, AudioDecoder, AudioFormat, AudioOutputConfig, FilterKind, GaplessPlayer, PeqBand,
-    PlaybackState, StemId, StemPack, StemPreset, StemQualityTier, MAX_EQ_BANDS,
+    AudioBuffer, AudioDecoder, AudioFormat, AudioOutputConfig, CrossfeedPreset, FilterKind,
+    GaplessPlayer, PeqBand, PlaybackState, ResamplerPhase, StemId, StemPack, StemPreset,
+    StemQualityTier, MAX_EQ_BANDS,
 };
 use std::f64::consts::TAU;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -276,6 +277,36 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeConfi
         }
         s.player
             .configure_peq(enabled == JNI_TRUE, preamp, &bands[..count]);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeConfigureCrossfeed(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    preset_id: jint,
+) {
+    jni_guard((), || {
+        if let Some(s) = unsafe { session_from_handle(handle) } {
+            let preset = CrossfeedPreset::from_i32(preset_id).unwrap_or(CrossfeedPreset::Off);
+            s.player.configure_crossfeed(preset);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeSetResamplerPhase(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    phase_id: jint,
+) {
+    jni_guard((), || {
+        if let Some(s) = unsafe { session_from_handle(handle) } {
+            let phase = ResamplerPhase::from_i32(phase_id).unwrap_or(ResamplerPhase::LinearPhase);
+            s.player.set_resampler_phase(phase);
+        }
     });
 }
 
@@ -886,6 +917,32 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeGetSo
     jni_guard(0, || {
         unsafe { session_from_handle(handle) }
             .map(|s| s.player.active().source_sample_rate() as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeGetSourceBitsPerSample(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jint {
+    jni_guard(0, || {
+        unsafe { session_from_handle(handle) }
+            .map(|s| s.player.active().source_bits_per_sample() as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeGetSourceBitrateKbps(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jint {
+    jni_guard(0, || {
+        unsafe { session_from_handle(handle) }
+            .map(|s| s.player.active().source_bitrate_kbps() as jint)
             .unwrap_or(0)
     })
 }
