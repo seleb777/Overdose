@@ -1,8 +1,20 @@
+import org.gradle.internal.os.OperatingSystem
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val overdoseAbi = providers.gradleProperty("overdoseAbi").orElse("arm64-v8a").get()
+val rustTarget = when (overdoseAbi) {
+    "arm64-v8a" -> "aarch64-linux-android"
+    "armeabi-v7a" -> "armv7-linux-androideabi"
+    "x86_64" -> "x86_64-linux-android"
+    "x86" -> "i686-linux-android"
+    else -> error("Unsupported overdoseAbi: $overdoseAbi")
+}
+val rustJniLibsDir = layout.buildDirectory.dir("generated/rustJniLibs")
 
 android {
     namespace = "com.overdose.player"
@@ -13,23 +25,17 @@ android {
         applicationId = "com.overdose.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.7.1"
+        versionCode = 13
+        versionName = "0.8.0"
 
         ndk {
-            abiFilters += listOf(providers.gradleProperty("overdoseAbi").orElse("arm64-v8a").get())
+            abiFilters += listOf(overdoseAbi)
         }
+    }
 
-        externalNativeBuild {
-            cmake {
-                arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
-                    "-DOVERDOSE_BUILD_CLI=OFF",
-                    "-DOVERDOSE_BUILD_TESTS=OFF",
-                    "-DOVERDOSE_ENABLE_SOXR=ON",
-                    "-DOVERDOSE_BUILD_ANDROID_JNI=ON"
-                )
-            }
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(rustJniLibsDir)
         }
     }
 
@@ -67,13 +73,55 @@ android {
         compose = true
         buildConfig = true
     }
+}
 
-    externalNativeBuild {
-        cmake {
-            path = file("../../CMakeLists.txt")
-            version = "3.31.6"
+val buildRustJni by tasks.registering {
+    group = "build"
+    description = "Compile crates/overdose-jni into liboverdose_jni.so for $overdoseAbi ($rustTarget)"
+
+    val workspaceRoot = rootProject.projectDir.parentFile
+    val outSo = rustJniLibsDir.map { it.file("$overdoseAbi/liboverdose_jni.so") }
+    outputs.file(outSo)
+
+    doLast {
+        val ndkDir = android.ndkDirectory
+        val os = OperatingSystem.current()
+        val hostTag = when {
+            os.isLinux -> "linux-x86_64"
+            os.isWindows -> "windows-x86_64"
+            os.isMacOsX -> if (System.getProperty("os.arch") == "aarch64") "darwin-arm64" else "darwin-x86_64"
+            else -> error("Unsupported host OS for Android NDK")
         }
+        val clangPrefix = when (overdoseAbi) {
+            "arm64-v8a" -> "aarch64-linux-android26-clang"
+            "armeabi-v7a" -> "armv7a-linux-androideabi26-clang"
+            "x86_64" -> "x86_64-linux-android26-clang"
+            "x86" -> "i686-linux-android26-clang"
+            else -> error("Unsupported ABI: $overdoseAbi")
+        }
+        val ext = if (os.isWindows) ".cmd" else ""
+        val binDir = ndkDir.resolve("toolchains/llvm/prebuilt/$hostTag/bin")
+        val linker = binDir.resolve("$clangPrefix$ext")
+        val ar = binDir.resolve("llvm-ar${if (os.isWindows) ".exe" else ""}")
+        val targetEnvKey = rustTarget.uppercase().replace('-', '_')
+
+        exec {
+            workingDir = workspaceRoot
+            environment("CARGO_TARGET_${targetEnvKey}_LINKER", linker.absolutePath)
+            environment("CARGO_TARGET_${targetEnvKey}_AR", ar.absolutePath)
+            environment("CC_${rustTarget.replace('-', '_')}", linker.absolutePath)
+            commandLine("cargo", "build", "-p", "overdose-jni", "--release", "--target", rustTarget)
+        }
+
+        val builtSo = workspaceRoot.resolve("target/$rustTarget/release/liboverdose_jni.so")
+        val destSo = outSo.get().asFile
+        destSo.parentFile.mkdirs()
+        builtSo.copyTo(destSo, overwrite = true)
     }
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildRustJni)
 }
 
 // Keep the preview's existing data and installation separate from stable releases.

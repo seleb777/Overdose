@@ -23,9 +23,9 @@ Android 8 или новее, arm64-v8a. Установите APK поверх 0.
 
 ## Сборка
 
-Оболочка на Kotlin и Jetpack Compose использует C++20 через `jni/overdose_jni.cpp`. Обычный выход работает через Oboe. Прямой USB использует USB Host и изохронные передачи через usbfs. Режим и частота зависят от устройства. Аппаратный bit-perfect и фиксированная частота кадров не гарантируются.
+Оболочка на Kotlin и Jetpack Compose использует нативное ядро на Rust (`crates/overdose-core` + `crates/overdose-jni`, собираемое в `liboverdose_jni.so`). Обычный выход работает напрямую через NDK AAudio (LowLatency). Прямой USB использует USB Host и изохронные передачи через `usbdevfs`. Режим и частота зависят от устройства. Аппаратный bit-perfect и фиксированная частота кадров не гарантируются.
 
-Требуются JDK 17, SDK 35, NDK 29.0.14206865 и CMake 3.31.6. В каталоге android выполните
+Требуются JDK 17, SDK 35, NDK 29.0.14206865, Rust toolchain и таргет `rustup target add aarch64-linux-android`. В каталоге `android` выполните:
 
 ```sh
 bash gradlew testReleaseUnitTest lintRelease assembleRelease

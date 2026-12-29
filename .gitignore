@@ -1,6 +1,6 @@
 # Build directories
+target/
 build/
-cmake-build-*/
 out/
 
 # CMake & Ninja artifacts

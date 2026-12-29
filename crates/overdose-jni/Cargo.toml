@@ -1,0 +1,14 @@
+[package]
+name = "overdose-jni"
+version.workspace = true
+edition.workspace = true
+description = "Android JNI bridge, AAudio output, and direct USB UAC2 output for Overdose"
+
+[lib]
+name = "overdose_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+overdose-core = { path = "../overdose-core", default-features = false }
+jni = { workspace = true }
+libc = { workspace = true }

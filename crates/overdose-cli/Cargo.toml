@@ -1,0 +1,13 @@
+[package]
+name = "overdose-cli"
+version.workspace = true
+edition.workspace = true
+description = "Desktop CLI audio player and verification harness for Overdose"
+
+[[bin]]
+name = "overdose_cli"
+path = "src/main.rs"
+
+[dependencies]
+overdose-core = { path = "../overdose-core", features = ["desktop-audio"] }
+libc = { workspace = true }

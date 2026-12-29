@@ -1,38 +1,37 @@
 # Overdose
 
-Кроссплатформенный локальный аудиоплеер на **C++20** с модульным аудиоядром для **Windows** и **Android (NDK + Google Oboe + Jetpack Compose)**.
+Кроссплатформенный локальный аудиоплеер на **Rust** (pure-Rust аудиоядро, десктопный CLI, Android JNI + AAudio + прямой USB-ЦАП) с интерфейсом для Android на **Kotlin + Jetpack Compose**.
 
-## Overdose Music 0.7.1 для Android
+## Структура Cargo Workspace
 
-[Скачать APK для ARM64](https://github.com/seleb777/Overdose/releases/download/v0.7.1/Overdose-0.7.1-arm64.apk) · [Инструкция](android/README.md) · [Проверки](TEST_REPORT.md)
+- **`crates/overdose-core`** — pure-Rust аудиодвижок:
+  - **Декодирование (`AudioDecoder` / `SymphoniaStream`)**: `symphonia` (FLAC, MP3, WAV, OGG Vorbis, AAC/M4A, ALAC, AIFF, MKV) с сохранением нативной частоты дискретизации, защитой от невалидных float-сэмплов (`NaN`/`Inf`), точным seek по кадрам и потоковым расчётом огибающей волны.
+  - **Высокоточный ресэмплер (`Resampler` / `StreamingResampler`)**: `rubato` (линейно-фазовый FFT / Blackman-Harris2 Sinc) с компенсацией задержки фильтра и точным до кадра дренажом на EOF.
+  - **Потоковый движок (`AudioEngine`) и бесшовная очередь (`GaplessPlayer`)**: фоновый декодер + lock-free SPSC кольцевой буфер, 5-полосный параметрический эквалайзер (`Equalizer`) с бесшовной передачей состояния фильтров на стыке треков, изменение скорости (varispeed и OLA pitch-lock с фазовым выравниванием зёрен) и плавный 6 мс de-click.
+  - **4-стемный микшер и сепаратор (`StemMixer` / `StemSeparator`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other` (с NEON SIMD на `aarch64`), режимы `Eco` / `Balanced` / `Studio`, кэш WAV-стемов и нативный staging 44.1 кГц для нейросетевой модели **Meta HTDemucs v4** (ONNX Runtime).
+  - **Десктопный аудиовыход (`DesktopAudioOutput`)**: `cpal` (ALSA / PipeWire / PulseAudio на Linux, WASAPI на Windows, CoreAudio на macOS).
+- **`crates/overdose-cli`** — консольный плеер (`overdose_cli`) для Linux / Windows / macOS.
+- **`crates/overdose-jni`** — нативная библиотека `liboverdose_jni.so` для Android: все 47 JNI-экспортов `OverdoseNative.kt`, прямой вывод через NDK **AAudio** (`LowLatency`, `Exclusive` с фолбэком в `Shared`) и прямой изохронный USB Audio 2.0 (24-bit PCM) через Linux `usbdevfs`.
 
-Версия 0.7.1 обновляет Overdose Music 0.7.0. В ней появились бесшовная очередь, прямой USB-выход и перемотка в мини-плеере. Устанавливается рядом с 0.6.0 и Tide. Плейлисты и настройки прежних установок автоматически не переносятся.
+## Сборка и запуск (Linux / Windows / macOS)
 
-<img src="docs/screenshots/0.7.0/player.png" width="270" alt="Волна"> <img src="docs/screenshots/0.7.0/lyrics.png" width="270" alt="Синхронный текст">
+```bash
+# Запустить все юнит- и интеграционные тесты
+cargo test --workspace
 
-## Возможности ядра
+# Собрать релизный CLI-плеер
+cargo build --release -p overdose-cli
 
-- **Декодирование аудио (`AudioDecoder`)**: встроенная поддержка **FLAC (16/24-bit)**, **MP3**, **WAV** и **OGG Vorbis** через `miniaudio` + `stb_vorbis` с сохранением нативной частоты дискретизации исходника (UTF-16 пути Windows поддерживаются).
-- **Ресэмплер SoX (`libsoxr` 0.1.3)**: подключён по умолчанию в режиме **`SOXR_VHQ`** (высокоточный ресэмплинг, например `44.1 / 96 кГц → 48 кГц` перед системным микшером Android или под частоту ЦАП).
-- **Аудиовыход**:
-  - **Windows / Desktop**: `DesktopAudioOutput` на `miniaudio` (WASAPI Shared & **WASAPI Exclusive** — можно выбирать устройство по имени, например `--device MOTU`).
-  - **Android** — обычный вывод через Oboe 1.9.3 (AAudio Float32, LowLatency). В 0.7.1 доступен отдельный [эксклюзивный USB-выход](android/README.md) для совместимых синхронных UAC2-устройств. При потере ЦАП воспроизведение останавливается.
-- **4-стемный микшер в реальном времени (`StemMixer`)**: синхронное микширование `Vocals`, `Drums`, `Bass`, `Other`, `Mute` / `Solo` и пресеты (**Оригинал**, **Минус**, **Акапелла**, **Бас + Барабаны**) + кэш стемов и интерфейс `StemSeparator` под ONNX Runtime (**HTDemucs v4** / **MDX-Net**).
+# Показать доступные аудиовыходы
+./target/release/overdose_cli --devices
 
-## Сборка и запуск на Windows (CMake + Ninja + MinGW/GCC)
+# Проиграть аудиофайл (FLAC / MP3 / WAV / OGG / M4A / ALAC / AIFF)
+./target/release/overdose_cli /path/to/track.flac --rate 48000
 
-```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
+# Запустить встроенную проверку 4-стемного микшера и ресэмплера
+./target/release/overdose_cli
 ```
 
-Запуск CLI-плеера на Windows:
+## Сборка Android APK
 
-```powershell
-# Показать все аудиовыходы (включая MOTU)
-.\build\cli\overdose_cli.exe --devices
-
-# Проиграть FLAC / MP3 / WAV / OGG через MOTU в WASAPI Exclusive
-.\build\cli\overdose_cli.exe "C:\Music\track.flac" --device MOTU --rate 48000 --exclusive
-```
+См. [android/README.md](android/README.md). Требуется установленный Rust-таргет `aarch64-linux-android` (`rustup target add aarch64-linux-android`) и Android NDK 29.

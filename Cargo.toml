@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/overdose-core",
+    "crates/overdose-cli",
+    "crates/overdose-jni",
+]
+
+[workspace.package]
+version = "0.8.0"
+edition = "2024"
+
+[workspace.dependencies]
+symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "flac", "mp3", "wav", "ogg", "vorbis", "pcm", "aac", "alac", "isomp4", "mkv", "aiff"] }
+rubato = "5.2"
+cpal = "0.18"
+jni = "0.21"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
