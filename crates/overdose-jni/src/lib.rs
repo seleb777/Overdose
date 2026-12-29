@@ -2,10 +2,11 @@ mod aaudio_output;
 mod usb_output;
 
 use crate::aaudio_output::AaudioOutput;
-use crate::usb_output::UsbOutput;
+use crate::usb_output::{UsbOutput, UsbStartConfig};
 use jni::objects::{JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use overdose_core::usb_pcm::UsbPcmFormat;
 use overdose_core::{
     AudioBuffer, AudioDecoder, AudioFormat, AudioOutputConfig, GaplessPlayer, PlaybackState,
     StemId, StemPack, StemPreset, StemQualityTier,
@@ -135,6 +136,7 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeDestr
 // ============================================================================
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeStartUsb(
     _env: JNIEnv,
     _this: JObject,
@@ -142,16 +144,39 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeStart
     fd: jint,
     endpoint: jint,
     max_packet: jint,
+    interval: jint,
+    pcm_format: jint,
+    fb_endpoint: jint,
+    fb_max_packet: jint,
+    fb_interval: jint,
 ) -> jint {
     jni_guard(libc::EINVAL, || {
         let Some(s) = (unsafe { session_from_handle(handle) }) else {
             return libc::EINVAL;
         };
-        if max_packet <= 0 {
+        let Some(fmt) = UsbPcmFormat::from_i32(pcm_format) else {
+            return libc::EINVAL;
+        };
+        if max_packet <= 0
+            || !(1..=15).contains(&endpoint)
+            || !(1..=4).contains(&interval)
+            || !(0..=255).contains(&fb_endpoint)
+            || fb_max_packet < 0
+            || fb_interval < 0
+        {
             return libc::EINVAL;
         }
         s.output.stop();
-        s.usb.start(fd, endpoint, max_packet as u32)
+        s.usb.start(UsbStartConfig {
+            fd,
+            endpoint: endpoint as u8,
+            max_packet: max_packet as u32,
+            interval: interval as u8,
+            pcm_format: fmt,
+            fb_endpoint: fb_endpoint as u8,
+            fb_max_packet: fb_max_packet as u32,
+            fb_interval: fb_interval as u8,
+        })
     })
 }
 

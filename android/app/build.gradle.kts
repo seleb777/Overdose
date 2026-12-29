@@ -116,6 +116,7 @@ val buildRustJni by tasks.registering {
             workingDir = workspaceRoot
             environment("CARGO_TARGET_${targetEnvKey}_LINKER", linker.absolutePath)
             environment("CARGO_TARGET_${targetEnvKey}_AR", ar.absolutePath)
+            environment("CARGO_TARGET_${targetEnvKey}_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
             environment("CC_${rustTarget.replace('-', '_')}", linker.absolutePath)
             commandLine("cargo", "build", "-p", "overdose-jni", "--release", "--target", rustTarget)
         }

@@ -3,10 +3,29 @@ package com.overdose.player.audio
 class OverdoseNative(private val sampleRate: Int = 48000) {
     private var handle: Long = nativeCreate(sampleRate)
 
-    fun startUsb(fd: Int, endpoint: Int, maxPacket: Int) = nativeStartUsb(handle, fd, endpoint, maxPacket)
+    fun startUsb(
+        fd: Int,
+        endpoint: Int,
+        maxPacket: Int,
+        interval: Int = 1,
+        pcmFormat: Int = 1,
+        fbEndpoint: Int = 0,
+        fbMaxPacket: Int = 0,
+        fbInterval: Int = 0
+    ) = nativeStartUsb(handle, fd, endpoint, maxPacket, interval, pcmFormat, fbEndpoint, fbMaxPacket, fbInterval)
     fun stopUsb() = nativeStopUsb(handle)
     fun usbGain(db: Float) = nativeUsbGain(handle, db)
-    private external fun nativeStartUsb(handle: Long, fd: Int, endpoint: Int, maxPacket: Int): Int
+    private external fun nativeStartUsb(
+        handle: Long,
+        fd: Int,
+        endpoint: Int,
+        maxPacket: Int,
+        interval: Int,
+        pcmFormat: Int,
+        fbEndpoint: Int,
+        fbMaxPacket: Int,
+        fbInterval: Int
+    ): Int
     private external fun nativeStopUsb(handle: Long)
     private external fun nativeUsbGain(handle: Long, db: Float)
 
@@ -33,6 +52,9 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
 
     fun loadTrack(path: String, followSourceRate: Boolean = false): Boolean =
         if (handle != 0L) nativeLoadTrack(handle, path, if (followSourceRate) 0 else sampleRate) else false
+
+    fun loadTrackAtRate(path: String, rate: Int): Boolean =
+        if (handle != 0L && rate > 0) nativeLoadTrack(handle, path, rate) else false
 
     fun prepareNext(path: String) = nativePrepareNext(handle, path)
     fun discardStandby() = nativeDiscardStandby(handle)

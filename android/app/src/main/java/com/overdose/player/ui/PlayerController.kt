@@ -323,7 +323,12 @@ class PlayerController(private val app: Application) {
             withContext(serial) {
                 if (device != null) {
                     native.usbGain(uiState.value.usbGainDb)
-                    usb.open(device)
+                    val trackPath = activeReadablePath
+                    usb.open(device) { negotiatedRate ->
+                        val ok = if (trackPath != null) native.loadTrackAtRate(trackPath, negotiatedRate) else true
+                        if (ok) with(uiState.value) { native.configureEq(eqEnabled, preamp, bands) }
+                        ok
+                    }
                 } else {
                     usb.close()
                     check(native.ensureOutputStarted(false)) { "Не удалось открыть аудиовыход" }

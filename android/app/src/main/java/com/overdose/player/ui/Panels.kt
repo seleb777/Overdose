@@ -257,7 +257,7 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
             player.setUsbGain(it.roundToInt().toFloat())
         }
     } else {
-        Text("Обычный выход через Android. Для прямого USB нужен синхронный USB Audio 2.0 с PCM 24 бит.",
+        Text("Обычный выход через Android. Для прямого USB нужен USB Audio 2.0 ЦАП (асинхронный или синхронный, PCM 16/24/32 бит).",
             color = Subtle, fontSize = 14.sp)
     }
 }

@@ -57,7 +57,12 @@ internal class UsbDac(private val app: Context, private val native: OverdoseNati
         release = null
     }
 
-    fun open(device: UsbDevice): String {
+    /**
+     * Opens the UAC2 USB DAC, negotiates the best supported sample rate (via UAC2 RANGE + CUR),
+     * invokes [onRateNegotiated] if the engine must resample to the DAC's clock, and starts
+     * direct isochronous USB streaming (Async w/ feedback, Sync, or Adaptive; 16/24/32-bit PCM).
+     */
+    fun open(device: UsbDevice, onRateNegotiated: (Int) -> Boolean = { true }): String {
         close()
         native.stopOutput()
         val conn = checkNotNull(manager.openDevice(device)) { "Не удалось открыть USB-ЦАП" }
@@ -76,7 +81,7 @@ internal class UsbDac(private val app: Context, private val native: OverdoseNati
         }
         try {
             val p = checkNotNull(Uac2Profile.parse(conn.rawDescriptors)) {
-                "Нужен синхронный USB Audio 2.0 с PCM 24 бит"
+                "Нужен USB Audio 2.0 ЦАП с поддержкой PCM 16/24/32 бит"
             }
             val interfaces = device.interfaces()
             val ac = interfaces.first { it.id == p.control && it.alternateSetting == 0 }
@@ -88,29 +93,121 @@ internal class UsbDac(private val app: Context, private val native: OverdoseNati
             stream = alt
             idle = zero
             address = (p.clock shl 8) or p.control
+
             val saved = conn.rate(address)
-            val requested = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(native.outputSampleRate()).array()
-            if (!saved.contentEquals(requested)) {
-                previousRate = saved
-                check(conn.setRate(address, requested) && conn.rate(address).contentEquals(requested)) {
-                    "ЦАП не принял частоту ${native.outputSampleRate()} Гц"
+            val savedRate = bytesToRate(saved)
+            val desiredRate = native.outputSampleRate()
+
+            val targetRate = if (!p.clockProgrammable) {
+                savedRate
+            } else {
+                val supported = conn.queryRates(address).filter { p.fitsSampleRate(it) }
+                pickBestRate(desiredRate, supported, p)
+            }
+
+            if (p.clockProgrammable) {
+                val requested = rateToBytes(targetRate)
+                if (!saved.contentEquals(requested)) {
+                    previousRate = saved
+                    check(conn.setRate(address, requested) && conn.rate(address).contentEquals(requested)) {
+                        "ЦАП не принял частоту $targetRate Гц"
+                    }
                 }
             }
-            check(conn.setInterface(alt)) { "ЦАП не принял PCM 24 бит" }
-            val error = native.startUsb(conn.fileDescriptor, p.endpoint, p.maxPacket)
+
+            if (targetRate != desiredRate) {
+                check(onRateNegotiated(targetRate)) {
+                    "Не удалось адаптировать поток под $targetRate Гц"
+                }
+            }
+
+            check(conn.setInterface(alt)) { "ЦАП не принял режим ${p.pcmFormat.label}" }
+            val error = native.startUsb(
+                fd = conn.fileDescriptor,
+                endpoint = p.endpoint,
+                maxPacket = p.maxPacket,
+                interval = p.interval,
+                pcmFormat = p.pcmFormat.nativeCode,
+                fbEndpoint = p.feedbackEndpoint,
+                fbMaxPacket = p.feedbackMaxPacket,
+                fbInterval = p.feedbackInterval
+            )
             check(error == 0) { "Не удалось запустить прямой USB-выход ($error)" }
-            return "USB Exclusive • PCM 24 бит"
+            return "${p.syncMode.label} • ${p.pcmFormat.label}"
         } catch (e: Exception) {
             close()
             throw e
         }
     }
 
-    // UAC2 Clock Source, SAM_FREQ_CONTROL, CUR (little endian).
+    // UAC2 Clock Source, CS_SAM_FREQ_CONTROL (0x0100), CUR (request=1) & RANGE (request=2).
     private fun UsbDeviceConnection.rate(address: Int) = ByteArray(4).also {
         check(controlTransfer(0xa1, 1, 0x100, address, it, 4, 500) == 4) { "ЦАП не сообщил частоту" }
     }
+
     private fun UsbDeviceConnection.setRate(address: Int, bytes: ByteArray) =
         controlTransfer(0x21, 1, 0x100, address, bytes, 4, 500) == 4
+
+    private fun UsbDeviceConnection.queryRates(address: Int): List<Int> {
+        val countBuf = ByteArray(2)
+        if (controlTransfer(0xa1, 2, 0x100, address, countBuf, 2, 500) != 2) return emptyList()
+        val numRanges = (countBuf[0].toInt() and 0xFF) or ((countBuf[1].toInt() and 0xFF) shl 8)
+        if (numRanges <= 0 || numRanges > 64) return emptyList()
+        val totalLen = 2 + numRanges * 12
+        val buf = ByteArray(totalLen)
+        if (controlTransfer(0xa1, 2, 0x100, address, buf, totalLen, 500) < totalLen) return emptyList()
+        return parseSampleRateRanges(buf)
+    }
+
+    companion object {
+        internal fun parseSampleRateRanges(buf: ByteArray): List<Int> {
+            if (buf.size < 2) return emptyList()
+            val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+            val numRanges = bb.short.toInt() and 0xFFFF
+            if (numRanges <= 0 || buf.size < 2 + numRanges * 12) return emptyList()
+            val standard = listOf(44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000)
+            val rates = linkedSetOf<Int>()
+            for (i in 0 until numRanges) {
+                val min = bb.int
+                val max = bb.int
+                val res = bb.int
+                if (min in 8_000..384_000 && max >= min) {
+                    if (min == max || res <= 0) {
+                        rates.add(min)
+                    } else if ((max - min) / res <= 32) {
+                        var r = min
+                        while (r <= max) {
+                            if (r in 8_000..384_000) rates.add(r)
+                            if (r > max - res) break
+                            r += res
+                        }
+                    } else {
+                        standard.filterTo(rates) { it in min..max && (it - min) % res == 0 }
+                        rates.add(min)
+                        rates.add(max.coerceAtMost(384_000))
+                    }
+                }
+            }
+            return rates.sorted()
+        }
+
+        internal fun pickBestRate(desired: Int, supported: List<Int>, profile: Uac2Profile): Int {
+            if (supported.isEmpty()) {
+                return if (profile.fitsSampleRate(desired)) desired else profile.maxSupportedSampleRate()
+            }
+            if (desired in supported) return desired
+            // 1. Prefer exact integer multiple (e.g. 44.1k -> 88.2k/176.4k)
+            supported.firstOrNull { it > desired && it % desired == 0 }?.let { return it }
+            // 2. Otherwise lowest supported rate above desired (avoid downsampling)
+            supported.firstOrNull { it > desired }?.let { return it }
+            // 3. Otherwise highest rate the DAC supports
+            return supported.last()
+        }
+
+        private fun rateToBytes(rate: Int): ByteArray =
+            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(rate).array()
+
+        private fun bytesToRate(bytes: ByteArray): Int =
+            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
+    }
 }

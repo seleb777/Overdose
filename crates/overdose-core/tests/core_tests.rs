@@ -1,4 +1,6 @@
-use overdose_core::usb_pcm::{pack24, PacketClock};
+use overdose_core::usb_pcm::{
+    pack16, pack24, pack24_in_32, pack32, AsyncPacketClock, PacketClock, UsbPcmFormat,
+};
 use overdose_core::{
     AudioBuffer, AudioDecoder, AudioEngine, AudioFormat, Equalizer, GaplessPlayer, PlaybackState,
     Resampler, ResamplerQuality, StemId, StemPack, StemPreset, StemQualityTier,
@@ -833,6 +835,85 @@ fn test_usb_pcm() {
 
     pack24(&mut out, f32::NAN);
     assert_eq!(out, [0, 0, 0], "Invalid samples must be silent");
+}
+
+#[test]
+fn test_usb_pcm_multiformat_and_async_clock() {
+    // 1. Multi-format PCM packing: PCM16, PCM24_in_32, PCM32
+    let mut b16 = [0u8; 2];
+    for v in i16::MIN..=i16::MAX {
+        pack16(&mut b16, v as f32 / 32_768.0_f32);
+        assert_eq!(i16::from_le_bytes(b16), v, "Exact PCM16 round-trip for {v}");
+    }
+    pack16(&mut b16, 1.5);
+    assert_eq!(i16::from_le_bytes(b16), i16::MAX);
+    pack16(&mut b16, f32::NAN);
+    assert_eq!(b16, [0, 0]);
+
+    let mut b24_32 = [0u8; 4];
+    pack24_in_32(&mut b24_32, 0.5);
+    assert_eq!(b24_32[0], 0, "UAC2 24-in-32 LSB pad byte must be 0");
+    assert_eq!(i32::from_le_bytes(b24_32) >> 8, 4_194_304);
+
+    let mut b32 = [0u8; 4];
+    pack32(&mut b32, 0.5);
+    assert_eq!(i32::from_le_bytes(b32), 1 << 30);
+    pack32(&mut b32, -1.0);
+    assert_eq!(i32::from_le_bytes(b32), i32::MIN);
+    pack32(&mut b32, 1.0);
+    assert_eq!(i32::from_le_bytes(b32), i32::MAX);
+    pack32(&mut b32, f32::INFINITY);
+    assert_eq!(b32, [0, 0, 0, 0]);
+
+    // Stereo frame packing wrapper
+    let mut frame = [0u8; 8];
+    UsbPcmFormat::Pcm32.pack_stereo_frame(&mut frame, 0.5, -0.5);
+    assert_eq!(i32::from_le_bytes(frame[0..4].try_into().unwrap()), 1 << 30);
+    assert_eq!(i32::from_le_bytes(frame[4..8].try_into().unwrap()), -(1 << 30));
+
+    // 2. Sync PacketClock with bInterval 1..=4
+    for interval in 1u8..=4 {
+        let stride = 1u64 << (interval - 1);
+        let pkts_per_sec = 8000 / stride;
+        let mut clock = PacketClock::with_interval(44_100, interval);
+        let mut total = 0u64;
+        for _ in 0..pkts_per_sec {
+            total += clock.next() as u64;
+        }
+        assert_eq!(total, 44_100, "Exact 44.1 kHz frames/sec for bInterval={interval}");
+    }
+
+    // 3. AsyncPacketClock: 16.16 High-Speed feedback (+1000 ppm fast DAC at 48 kHz -> 48048 Hz)
+    let mut async_clk = AsyncPacketClock::new(48_000, 1, 8);
+    let fast_q16 = (((48_048u64) << 16) + 4000) / 8000; // 6.006 frames/uframe in 16.16
+    let fb_bytes = (fast_q16 as u32).to_le_bytes();
+    assert!(async_clk.update_feedback(&fb_bytes));
+    assert_eq!(async_clk.feedback_updates(), 1);
+    let mut frames = 0u64;
+    for _ in 0..8000 {
+        let n = async_clk.next_packet_frames();
+        assert!((5..=8).contains(&n));
+        frames += n as u64;
+    }
+    assert!(
+        (48_046..=48_050).contains(&frames),
+        "Async clock must track +1000 ppm DAC feedback closely, got {frames}"
+    );
+
+    // 4. Reject corrupt/zero/wildly out-of-range feedback packets
+    let before = async_clk.current_q16();
+    assert!(!async_clk.update_feedback(&[0, 0, 0, 0]));
+    assert!(!async_clk.update_feedback(&0xFFFF_FFFFu32.to_le_bytes()));
+    assert!(!async_clk.update_feedback(&[1, 2]));
+    assert_eq!(async_clk.current_q16(), before);
+
+    // 5. Tolerate 3-byte 10.14 feedback & 16.16 frames-per-ms quirk (XMOS style)
+    let mut clk44 = AsyncPacketClock::new(44_100, 1, 8);
+    let q10_14 = ((((44_100u64) << 14) + 4000) / 8000) as u32;
+    assert!(clk44.update_feedback(&q10_14.to_le_bytes()[..3]));
+    let per_ms_q16 = ((((44_100u64) << 16) + 500) / 1000) as u32;
+    assert!(clk44.update_feedback(&per_ms_q16.to_le_bytes()));
+    assert_eq!(clk44.feedback_updates(), 2);
 }
 
 #[test]
