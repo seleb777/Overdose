@@ -121,13 +121,13 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
     fun isStemModeActive(): Boolean =
         if (handle != 0L) nativeIsStemModeActive(handle) else false
 
-    fun hasSoxBackend(): Boolean =
-        if (handle != 0L) nativeHasSoxBackend(handle) else false
+    fun hasHqResampler(): Boolean =
+        if (handle != 0L) nativeHasHqResampler(handle) else false
 
     fun hasNeonSimd(): Boolean = nativeHasNeonSimd()
 
     fun outputDeviceName(): String =
-        if (handle != 0L) nativeGetOutputDeviceName(handle) else "Oboe"
+        if (handle != 0L) nativeGetOutputDeviceName(handle) else "AAudio"
 
     fun setStemGain(stemIndex: Int, gain: Float) {
         if (handle != 0L) nativeSetStemGain(handle, stemIndex, gain)
@@ -181,7 +181,7 @@ class OverdoseNative(private val sampleRate: Int = 48000) {
     private external fun nativeGetOutputSampleRate(handle: Long): Int
     private external fun nativeIsPlaying(handle: Long): Boolean
     private external fun nativeIsStemModeActive(handle: Long): Boolean
-    private external fun nativeHasSoxBackend(handle: Long): Boolean
+    private external fun nativeHasHqResampler(handle: Long): Boolean
     private external fun nativeHasNeonSimd(): Boolean
     private external fun nativeGetOutputDeviceName(handle: Long): String
     private external fun nativeSetStemGain(handle: Long, stemIndex: Int, gain: Float)

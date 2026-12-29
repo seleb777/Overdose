@@ -227,12 +227,12 @@ private fun Signal(s: PlayerUiState, player: PlayerController, show: (Sheet?) ->
     val output = s.outputSampleRate
     val path = listOf(
         "Файл" to if (source > 0) "${s.currentTrack?.formatTag} • ${rate(source)}" else "Нет сигнала",
-        "PCM движка" to "Float32 • стерео",
+        "PCM движка" to "Symphonia • Float32 стерео",
         "Преобразование" to when {
             source == 0 -> "—"
             s.isStemModeActive -> "Микшер • ${rate(output)}"
             source == output -> "Без смены частоты"
-            s.hasSoxBackend -> "libsoxr VHQ → ${rate(output)}"
+            s.hasHqResampler -> "Rubato HQ → ${rate(output)}"
             else -> "Интерполяция → ${rate(output)}"
         },
         "Эквалайзер" to if (s.eqEnabled) "5 полос • ${s.preamp} дБ" else "Обход",

@@ -54,7 +54,7 @@ class PlayerController(private val app: Application) {
         eqEnabled = prefs.getBoolean("eq", false),
         preamp = prefs.getFloat("preamp", 0f),
         bands = List(5) { prefs.getFloat("band$it", 0f) },
-        hasSoxBackend = native.hasSoxBackend(), hasNeonSimd = native.hasNeonSimd()
+        hasHqResampler = native.hasHqResampler(), hasNeonSimd = native.hasNeonSimd()
     ))
     val uiState = _uiState.asStateFlow()
     private val _positionMs = MutableStateFlow(0L)

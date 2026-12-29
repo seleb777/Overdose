@@ -73,7 +73,7 @@ data class PlayerUiState(
     val waveformPeaks: List<Float> = emptyList(),
     val sourceSampleRate: Int = 0,
     val outputSampleRate: Int = 48000,
-    val hasSoxBackend: Boolean = false,
+    val hasHqResampler: Boolean = false,
     val hasNeonSimd: Boolean = false,
     val outputDeviceName: String = "Выход закрыт",
     val exclusiveMode: Boolean = false,

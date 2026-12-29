@@ -133,7 +133,7 @@ object MediaLibraryScanner {
     }
 
     /**
-     * Resolves a track to a readable local filesystem path for native C++ miniaudio decoding.
+     * Resolves a track to a readable local filesystem path for native Rust Symphonia decoding.
      * Falls back to copying from ContentResolver into app cache for Android 13-17 scoped storage.
      */
     suspend fun resolveNativeReadablePath(context: Context, track: LocalTrack): String? {

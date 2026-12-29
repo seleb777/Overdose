@@ -81,6 +81,13 @@ val buildRustJni by tasks.registering {
 
     val workspaceRoot = rootProject.projectDir.parentFile
     val outSo = rustJniLibsDir.map { it.file("$overdoseAbi/liboverdose_jni.so") }
+    inputs.files(
+        fileTree(workspaceRoot.resolve("crates")) {
+            include("**/*.rs", "**/Cargo.toml")
+        },
+        workspaceRoot.resolve("Cargo.toml"),
+        workspaceRoot.resolve("Cargo.lock")
+    )
     outputs.file(outSo)
 
     doLast {

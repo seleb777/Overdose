@@ -870,7 +870,7 @@ pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeIsSte
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeHasSoxBackend(
+pub extern "system" fn Java_com_overdose_player_audio_OverdoseNative_nativeHasHqResampler(
     _env: JNIEnv,
     _this: JObject,
     handle: jlong,
